@@ -456,8 +456,8 @@ class TestMediaFrameTemplate(unittest.TestCase):
 
     def test_every_picture_box_binds_the_frame_style(self) -> None:
         markers = {
-            "photo": "<button v-else-if=\"msg.media?.type === 'photo' && !msg.raw_data?.grouped_id\"",
-            "gif": "<button v-else-if=\"msg.media?.type === 'animation'\"",
+            "photo": "<button v-else-if=\"msg.media?.type === 'photo' && !msg.raw_data?.grouped_id && !msg.mediaPreviewFailed\"",
+            "gif": "<button v-else-if=\"msg.media?.type === 'animation' && !msg.mediaPreviewFailed\"",
             "video": '<div class="relative group media-frame"',
             "document": ":aria-label=\"t('Open image')\"",
             "placeholder": '<div v-if="ph.shape !== \'file\'" class="media-placeholder"',
