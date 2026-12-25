@@ -16682,9 +16682,20 @@
                         sessionStorage.setItem(SESSION_END_RELOAD_KEY, String(Date.now()))
                         if (!onPurpose) sessionStorage.setItem(SESSION_ENDED_NOTICE_KEY, '1')
                     } catch (e) { /* no storage: reload anyway */ }
+                    // The views that close with the session would drop the Back guard
+                    // next, and its history.back() cancels a reload that has started.
+                    // The page loaded next steps off the guard entry (settleAppGuard).
+                    appGuardActive = false
                     window.location.reload()
                 }
                 watch(isAuthenticated, reloadWhenSessionEnds)
+                // The sign-in inputs are empty after a sign-in and when a session ends.
+                // The form leaves the page in the same render, still filled in, so a
+                // password manager reads what was typed.
+                watch(isAuthenticated, () => {
+                    loginForm.value = { username: '', password: '' }
+                    tokenInput.value = ''
+                })
 
                 const performLogin = async () => {
                     loginError.value = ''
