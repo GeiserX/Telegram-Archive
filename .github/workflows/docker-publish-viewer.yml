@@ -247,8 +247,8 @@ jobs:
           name: digest-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/${{ matrix.arch }}
           if-no-files-found: error
-          retention-days: 1
-          # A re-run of a failed job uploads again.
+          # Long enough to re-run only the job that failed. That job uploads again.
+          retention-days: 7
           overwrite: true
 
   build-and-push:
@@ -305,7 +305,7 @@ jobs:
             args+=("$DOCKER_IMAGE@$digest")
           done
           docker buildx imagetools create --metadata-file "$RUNNER_TEMP/index.json" "${args[@]}"
-          digest=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/index.json")
+          digest=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["containerimage.descriptor"]["digest"])' < "$RUNNER_TEMP/index.json")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       # Historical tags may lack the checker or ignore its digest argument.
