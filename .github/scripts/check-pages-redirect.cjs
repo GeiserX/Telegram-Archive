@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const html = fs.readFileSync(".github/pages-redirect.html", "utf8");
-const [, script] = html.match(/<script>([\s\S]*?)<\/script>/);
+const [, script] = html.match(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/i);
 const origin = "https://geiserx.github.io";
 
 function destination(path) {
