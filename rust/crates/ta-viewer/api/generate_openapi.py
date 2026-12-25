@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regenerate rust/crates/ta-viewer/api/openapi.json from the 9.x FastAPI app.
 
-Run from repository root:
-    uv run --no-sync python rust/crates/ta-viewer/api/generate_openapi.py
+Create rust/crates/ta-viewer/api/ in a checkout of tag v9.16.2 and copy this file
+there. Run it from the root of that checkout:
+    uv run --locked python rust/crates/ta-viewer/api/generate_openapi.py
+Copy the new openapi.json back and keep the title and version it has here.
 """
 
 import json

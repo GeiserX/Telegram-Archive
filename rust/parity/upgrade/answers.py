@@ -40,7 +40,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote, urlencode
 
-from rust.parity.viewer import __main__ as driver
+from rust.parity.viewer import process as driver
 from rust.parity.viewer.scenarios import EPOCH, get, post
 from rust.parity.viewer.v10_shapes import (
     OPAQUE_REF,
@@ -642,7 +642,7 @@ class Viewers:
     baselines: dict[str, dict[tuple, str]] = field(default_factory=dict)
 
     def command(self, viewer: str) -> tuple[list[str], Path | None]:
-        # The reference runs as a module from the checkout root, as in rust.parity.viewer.
+        # The reference runs as a module from the checkout root.
         return (list(driver.PYTHON), self.repo) if viewer == "python" else ([str(self.native)], None)
 
     def collect(self, stage, side, viewer, target, home: Path, plan, fixture, secret):
