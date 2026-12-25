@@ -211,7 +211,7 @@ Search differs in one point: PostgreSQL does not ignore accents. See [Search](#s
 
 ### Go back to SQLite { #back-to-sqlite }
 
-The SQLite file in `data/backups` stays complete up to the moment of the move. To go back, stop both containers, set `DB_TYPE=sqlite` in `.env` and remove any `DATABASE_URL`. If a `DATABASE_URL` named your SQLite file before the move, put it back instead. Comment out `depends_on` and the `postgres` service again. Then start the backup first and the viewer after it. Do not remove the `postgres_data` volume until you are sure that you do not need it.
+Your SQLite file stays complete up to the moment of the move. To go back, stop both containers, set `DB_TYPE=sqlite` in `.env` and remove any `DATABASE_URL`. If a `DATABASE_URL` named your SQLite file before the move, put it back instead. Comment out `depends_on` and the `postgres` service again. Then start the backup first and the viewer after it. Do not remove the `postgres_data` volume until you are sure that you do not need it.
 
 Messages, viewer accounts and other changes saved after the move stay in PostgreSQL. No tool copies them back. Viewer accounts, share links and sessions are again as they were at the move. A share link that you revoked later, or an account that you deleted later, works again. Revoke or delete it again as soon as the viewer runs, and use "End every session" in the admin settings. The next backup fetches those messages from Telegram again if they still exist there.
 
