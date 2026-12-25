@@ -20,13 +20,26 @@ The Community Applications templates now pin `:9`, but Unraid keeps each install
 
 ### Changed
 
-- Pin both images to `:9` until you are ready. Back up the archive and stop 9.x by hand. The first 10.0 backup imports existing Telegram logins automatically. Keep `./data/session` and skip `auth`. While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. It takes the 9.x lock file `.tg-archive.lock` only while it imports a 9.x login. If the file system cannot lock files, 10.0 prints a warning and runs without the lock.
+- Pin both images to `:9` until you are ready. Back up the archive and stop 9.x by hand. The first 10.0 backup imports existing Telegram logins automatically. Keep `./data/session` and skip `auth`. While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. It takes the 9.x lock file `.tg-archive.lock` only while it imports a 9.x login. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. An empty `SESSION_NAME`, or one that ends in `/`, `.` or `..`, now stops the start. See [how to rename that login](operations/upgrading.md#authorize-100).
 - Upgrade all viewers together. [Rolling back](operations/upgrading.md#rollback-100) with a database that 10.0 wrote signs everyone out of the viewer.
 - Run `archive-tg config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
 - The viewer returns UTC timestamps and JSON booleans (`edit_hide` stays `0`, `1` or `null` on message routes and is a boolean in the `/ws/updates` `edit` frame). Update API clients before switching the server.
 - `POST /api/push/subscribe` now refuses subscription keys that cannot encrypt with HTTP 400 `Invalid subscription keys`. Scripts that previously sent placeholder keys must send real browser keys.
 - Requests to an event webhook, a transcription server, a single sign-on provider or a push service carry `User-Agent: Archive-TG/<version>`. 9.x sent the name of its Python library, so change any firewall rule that allows only that name.
 - The PyPI package `telegram-archive` now holds the native CLI and viewer, with both command names. Upgrade it in place. The new package `archive-tg` has no files of its own and installs the same version of `telegram-archive`. Applications that import the old Python classes or supply a Telethon client must stay on 9.x or call the CLI.
+- The first backup start builds new indexes, which can take several minutes on a large archive. The log shows `Building index` for a large table. If the start is interrupted, the next one builds them again.
+- The first viewer start clears every stored push subscription, and so does a start after a stop that was not clean. Each browser subscribes again the next time it opens the viewer.
+- 9.x and 10.0 cannot resume each other's JSON imports. Finish an interrupted import with the version that started it, or run the same command with `--merge`.
+- The storage size in the statistics can change. It now includes chat folders in the media folder that are links to a folder elsewhere. On Linux and macOS, a file with several hard links counts once.
+
+### Fixed
+
+- The listener now applies edits and deletions made in private chats and basic groups while it was disconnected. 9.x lost them. Deletions still need `LISTEN_DELETIONS=true`.
+- When the database is away for a moment, the listener tries a live update again up to five times. 9.x left that update out.
+- `SYNC_DELETIONS_EDITS` no longer marks messages as deleted when a group or channel only hides them from the account. With `DELETION_MODE=hard`, 9.x removed such messages from the archive.
+- When Telegram sends only part of a person's details, the stored last name, username and phone stay. 9.x cleared them.
+- An HTML import from Telegram Desktop 5 keeps attachments, the text of forwarded messages, polls, places and contacts. It reads one page at a time, goes on after a missing page and warns about it. 9.x stopped at the first missing page without a warning.
+- On PostgreSQL, each migration moves id counters that are behind their table. After a move from SQLite, new accounts, share links, audit entries and push subscriptions could fail with a duplicate key error.
 
 ## [9.16.2] - 2026-12-22
 
