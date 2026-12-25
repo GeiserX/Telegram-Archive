@@ -564,7 +564,7 @@ fn copy_new(target: &Path, path: &Path) -> Result<()> {
     let mut tmp = ta_files::builder()
         .tempfile_in(path.parent().ok_or(Error::Storage)?)
         .map_err(denied(path))?;
-    std::io::copy(&mut fs::File::open(target)?, &mut tmp)?;
+    std::io::copy(&mut fs::File::open(target).map_err(denied(target))?, &mut tmp)?;
     tmp.as_file().sync_all()?;
     ta_files::publish(tmp.into_temp_path(), path).map_err(denied(path))?;
     Ok(())

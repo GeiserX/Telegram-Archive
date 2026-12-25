@@ -49,7 +49,7 @@ esac
 case "${1:-}" in
     ""|viewer) [ $# -eq 0 ] || shift; exec telegram-archive viewer ${env_file:+"$env_file"} "$@" ;;
     config|--help|-h|--env-file|--env-file=*) exec telegram-archive viewer ${env_file:+"$env_file"} "$@" ;;
-    --version) exec telegram-archive "$@" ;;
+    --version) exec telegram-archive ${env_file:+"$env_file"} "$@" ;;
     uvicorn) [ -z "$native" ] || unsupported; shift ;;
     python|python3)
         [ -z "$native" ] || unsupported

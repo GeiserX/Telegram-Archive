@@ -387,7 +387,7 @@ for prefix in "" archive-tg; do
         # shellcheck disable=SC2086
         [[ $(run "$VIEWER" $prefix $command) == 'Usage: archive-tg viewer '* ]]
     done
-    for option in --env-file "--env-file= viewer" "--env-file /data/viewer.env --env-file /data/viewer.env viewer"; do
+    for option in --env-file "--env-file= viewer" "--env-file= --version" "--env-file /data/viewer.env --env-file /data/viewer.env viewer"; do
         # shellcheck disable=SC2086
         notice=$(expect_exit 2 run "$VIEWER" $prefix $option 2>&1)
         [[ $notice == 'Use --env-file PATH once before the command.' ]]

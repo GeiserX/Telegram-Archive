@@ -21286,14 +21286,19 @@
                 // A preview fails to load for many reasons: a format the browser cannot
                 // draw (SVG, HEIC), an ended session, a server error, no network. Only
                 // a 404 for the file itself says that it is gone, so one byte of it is
-                // asked for, once per file and only after a failure.
+                // asked for, once per file and only after a failure. An answer that
+                // settles nothing is not kept: the next failure asks again.
                 const goneFiles = new Map()
                 const fileIsGone = (url) => {
                     if (!goneFiles.has(url)) {
                         goneFiles.set(url, fetch(url, { headers: { Range: 'bytes=0-0' } }).then(async (res) => {
                             await res.body?.cancel()
+                            if (!res.ok && res.status !== 404) goneFiles.delete(url)
                             return res.status === 404
-                        }).catch(() => false))
+                        }).catch(() => {
+                            goneFiles.delete(url)
+                            return false
+                        }))
                     }
                     return goneFiles.get(url)
                 }

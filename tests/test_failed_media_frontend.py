@@ -83,12 +83,15 @@ def test_only_a_404_says_missing(handler: str, answer: str, missing: bool) -> No
     )
 
 
-def test_a_file_is_asked_for_once() -> None:
+def test_a_file_is_asked_for_once_after_a_clear_answer() -> None:
     _run(
         """
-        for (const status of [404, 503]) {
+        for (const status of [404, 206, 503, 0]) {
             requests.length = 0;
-            answer = async () => ({ status });
+            answer = async () => {
+                if (!status) throw new TypeError('offline');
+                return { status, ok: status === 206 };
+            };
             const url = `/media/r1/${status}_photo`;
             const first = photo(url), again = photo(url), later = photo(url);
             handleImageError({ target: {} }, first);
@@ -97,7 +100,8 @@ def test_a_file_is_asked_for_once() -> None:
             // The chat was opened again: new rows, the same file.
             handleImageError({ target: {} }, later);
             await settle();
-            assert.equal(requests.length, 1);
+            // An error or no answer settles nothing, so the new row asks again.
+            assert.equal(requests.length, [404, 206].includes(status) ? 1 : 2);
             for (const row of [first, again, later]) assert.equal(!!row.mediaLoadFailed, status === 404);
         }
         """
