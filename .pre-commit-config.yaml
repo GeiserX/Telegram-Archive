@@ -1,7 +1,8 @@
-# Vendored viewer assets are byte-exact copies verified against a sha256
-# manifest (tests/test_vendored_assets.py) — any fixer that touches them
-# breaks the manifest, so every mutating hook excludes them.
-exclude: '^telegram_archive/web/static/vendor/'
+# Vendored assets are byte-exact copies of upstream files, so no hook may touch them:
+# - telegram_archive/web/static/vendor/ is checked against a sha256 manifest
+#   by tests/test_vendored_assets.py.
+# - rust/crates/ta-viewer/api/vendor/ lists its sha256 sums in its README.md.
+exclude: '^(telegram_archive/web/static/vendor|rust/crates/ta-viewer/api/vendor)/'
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
