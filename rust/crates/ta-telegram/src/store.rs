@@ -645,13 +645,6 @@ impl Store {
         )
         .execute(&mut db)
         .await?;
-        // A crash during channel seeding may strand a covered update in
-        // memory. Keep a positive starting point so dialog seeding on resume
-        // cannot overwrite it with a newer head. Existing channels are never
-        // guarded. Consume the guard and rewind in the same transaction.
-        sqlx::query("CREATE TABLE IF NOT EXISTS seed_guard (id INTEGER PRIMARY KEY)")
-            .execute(&mut db)
-            .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS startup_guard (kind TEXT PRIMARY KEY)")
             .execute(&mut db)
             .await?;
@@ -662,15 +655,6 @@ impl Store {
         .execute(&mut db)
         .await?;
         let mut recovery = db.begin().await?;
-        // Before the account had a position, nothing is known about its
-        // channels. Rewind them once the next list names them. After a later
-        // crash the heads of that list apply, as on a first start.
-        sqlx::query(
-            "UPDATE OR REPLACE startup_guard SET kind = 'interrupted' WHERE kind = 'discovering'
-                     AND NOT EXISTS (SELECT 1 FROM ta_session WHERE pts > 0)",
-        )
-        .execute(&mut *recovery)
-        .await?;
         // Zero would sample another head and skip the very updates we lost.
         // Use a positive difference cursor, even if GetState never returned.
         sqlx::query(
@@ -679,13 +663,8 @@ impl Store {
         )
         .execute(&mut *recovery)
         .await?;
-        sqlx::query("DELETE FROM startup_guard WHERE kind = 'account'")
-            .execute(&mut *recovery)
-            .await?;
-        sqlx::query("INSERT OR REPLACE INTO channel (id, pts) SELECT id, 1 FROM seed_guard")
-            .execute(&mut *recovery)
-            .await?;
-        sqlx::query("DELETE FROM seed_guard")
+        // 10.0.0 also kept marks to ask channels without a position from 1.
+        sqlx::raw_sql("DELETE FROM startup_guard; DROP TABLE IF EXISTS seed_guard")
             .execute(&mut *recovery)
             .await?;
         recovery.commit().await?;
@@ -757,84 +736,26 @@ impl Store {
 
     // Arm before the sender starts. A failed login, a cancelled GetState or
     // a full input queue can all precede the first checkpoint transaction.
-    pub(crate) async fn begin_capture(&self, empty: bool) -> Result<()> {
+    pub(crate) async fn begin_capture(&self) -> Result<()> {
         if self.defer_login.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut db = self.db.lock().await;
-        let mut tx = db.begin().await?;
-        if empty {
-            sqlx::query("INSERT OR IGNORE INTO startup_guard VALUES ('account')")
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query("INSERT OR IGNORE INTO startup_guard VALUES ('discovering')")
-            .execute(&mut *tx)
+        sqlx::query("INSERT OR IGNORE INTO startup_guard VALUES ('account')")
+            .execute(&mut *self.db.lock().await)
             .await?;
-        tx.commit().await?;
-        if empty {
-            self.defer_login_checkpoint();
-        }
+        self.defer_login_checkpoint();
         Ok(())
     }
 
-    pub(crate) async fn guard_channels(&self, ids: &[i64]) -> Result<()> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut db = self.db.lock().await;
-        let mut tx = db.begin().await?;
-        let interrupted: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM startup_guard WHERE kind = 'interrupted')",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        for id in ids {
-            if interrupted {
-                sqlx::query("INSERT OR IGNORE INTO channel (id, pts) VALUES (?, 1)")
-                    .bind(*id)
-                    .execute(&mut *tx)
-                    .await?;
-            } else {
-                sqlx::query("INSERT OR IGNORE INTO seed_guard (id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM channel WHERE id = ?)")
-                    .bind(*id)
-                    .bind(*id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-        // Replace the discovery marker with per-channel protection in
-        // one transaction, including when a cancelled caller never retries.
-        sqlx::query("DELETE FROM startup_guard WHERE kind IN ('discovering', 'interrupted')")
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Updates were lost before the channel list, nobody knows of which
-    /// channels. The next list rewinds each one without a position.
-    pub(crate) async fn lost_updates(&self) -> Result<()> {
-        sqlx::query(
-            "UPDATE OR REPLACE startup_guard SET kind = 'interrupted' WHERE kind = 'discovering'",
-        )
-        .execute(&mut *self.db.lock().await)
-        .await?;
-        Ok(())
-    }
-
-    // Only retire heads the relay actually adopted. A failed seed can
-    // leave additional guards which must still rewind on the next open.
+    /// Give each of these channels without a position its first start here.
+    /// `account`: no update up to the account's own position can be lost now.
     pub(crate) async fn finish_startup(
         &self,
         account: bool,
-        ids: &[i64],
-        complete: bool,
         starts: impl IntoIterator<Item = (i64, i32)>,
     ) -> Result<()> {
         let mut db = self.db.lock().await;
         let mut tx = db.begin().await?;
-        // The first one of a channel stays.
         for (id, pts) in starts {
             sqlx::query("INSERT OR IGNORE INTO channel (id, pts) VALUES (?, ?)")
                 .bind(id)
@@ -842,21 +763,8 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        if complete {
-            // No update for an unseen channel is left without a position.
-            // Only a channel list can resolve an earlier interruption.
-            sqlx::query("DELETE FROM startup_guard WHERE kind = 'discovering'")
-                .execute(&mut *tx)
-                .await?;
-        }
         if account {
             sqlx::query("DELETE FROM startup_guard WHERE kind = 'account'")
-                .execute(&mut *tx)
-                .await?;
-        }
-        for id in ids {
-            sqlx::query("DELETE FROM seed_guard WHERE id = ?")
-                .bind(*id)
                 .execute(&mut *tx)
                 .await?;
         }

@@ -1,0 +1,2 @@
+- The listener no longer misses a message that arrives while it starts, in a channel or supergroup that is not in its chat list yet. In 10.0.0 such a message could be missing until the next backup, and its event webhook never fired (#1123).
+- After a crash during the first start of a login, the listener starts each channel at its newest message in the chat list. 10.0.0 could ask Telegram for the whole history of every channel instead. Telegram refuses that for a busy channel, so its new messages were missing until the next backup and their event webhooks never fired (#1123).

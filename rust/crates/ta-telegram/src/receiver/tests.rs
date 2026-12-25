@@ -95,6 +95,8 @@ struct World {
     /// Never answer.
     hang: bool,
     timeout: Option<i32>,
+    /// Name a changed channel without its newest post.
+    only_notices: bool,
     /// Answer the next channel request with "too long".
     long: bool,
     fail: BTreeMap<i64, (i32, &'static str)>,
@@ -188,7 +190,9 @@ impl World {
         let mut other_updates = Vec::new();
         for (&chat, &pts) in self.pts.iter().filter(|(chat, _)| **chat != ACCOUNT) {
             other_updates.push(too_long(chat, Some(pts)));
-            other_updates.push(new(chat, pts));
+            if !self.only_notices {
+                other_updates.push(new(chat, pts));
+            }
         }
         Ok(types::updates::Difference {
             new_messages: (from + 1..=pts).map(|id| message(ACCOUNT, id)).collect(),
@@ -453,6 +457,34 @@ async fn too_long_starts_at_the_stored_position() {
     world.lock().unwrap().send(vec![too_long(3, Some(68))]);
     assert_eq!(drain(&mut receiver, QUIET).await, [(3, 69), (3, 70)]);
     assert_eq!(asked(), [(3, 68)]);
+}
+
+/// The account's answer names a new channel, with its newest position, before
+/// the listener reads the message that came during its start.
+#[tokio::test]
+async fn a_message_of_a_new_channel_during_the_start_comes_once() {
+    for with_hash in [true, false] {
+        let (mut receiver, world) = start(&[(ACCOUNT, 5, 5), (1, 10, 10)]).await;
+        if with_hash {
+            let peer = PeerInfo::Channel {
+                id: 3,
+                auth: Some(PeerAuth::from_hash(300)),
+                kind: None,
+            };
+            receiver.session.cache_peer(peer).await.unwrap();
+        }
+        {
+            let mut world = world.lock().unwrap();
+            world.only_notices = true;
+            world.pts.insert(3, 70);
+            let posts = vec![world.post(3), world.post(3)];
+            world.send(posts);
+        }
+        assert_eq!(drain(&mut receiver, QUIET).await, [(3, 71), (3, 72)]);
+        assert_eq!(position(&receiver, 3), Some(72));
+        // The new channel needs no request, with or without its hash.
+        assert_eq!(world.lock().unwrap().asked, [(ACCOUNT, 5), (1, 10)]);
+    }
 }
 
 #[tokio::test]
