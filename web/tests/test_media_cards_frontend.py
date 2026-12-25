@@ -7,6 +7,29 @@ import unittest
 from page import INDEX_HTML, NODE
 
 
+class TestViewerSurfaces:
+    def test_placeholder_names_the_reason(self):
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        # The reason is read once (mediaMissingReason) and worded once
+        # (MISSING_REASONS), for the placeholder and an album's tile alike.
+        reasons = html[html.index("const MISSING_REASONS = {") :]
+        reasons = reasons[: reasons.index("}")]
+        assert "oversize: 'over the download limit'" in reasons
+        assert "filtered: 'skipped by the media filter'" in reasons
+        # A genuine pending row: never "will download on next backup", which is
+        # false once the retries gave up.
+        assert "pending: 'not downloaded yet'" in reasons
+        assert "Will download on next backup" not in html
+        which = html[html.index("const mediaMissingReason = (msg) => {") :]
+        which = which[: which.index("\n                }\n")]
+        assert "if (media.skip_reason === 'oversize') return 'oversize'" in which
+        assert "if (media.skip_reason === 'filtered') return 'filtered'" in which
+        assert "return 'pending'" in which
+        body = html[html.index("const mediaPlaceholder = (msg) => {") :]
+        body = body[: body.index("\n                }\n")]
+        assert "const reason = t(MISSING_REASONS[kind])" in body
+
+
 class TestNoDownloadSessionKeepsTheReason:
     def test_the_placeholder_reason_branches_do_not_depend_on_the_session(self):
         html = INDEX_HTML.read_text(encoding="utf-8")

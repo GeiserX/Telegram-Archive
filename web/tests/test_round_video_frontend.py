@@ -7,7 +7,7 @@ from page import INDEX_HTML
 
 
 class TestViewerRendersRoundVideos:
-    @pytest.fixture(scope="class")
+    @pytest.fixture
     def html(self) -> str:
         return INDEX_HTML.read_text(encoding="utf-8")
 

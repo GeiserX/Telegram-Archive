@@ -239,7 +239,10 @@ class TestSenderPresentation(unittest.TestCase):
         start = self.html.index("const getMediaDisplayName = (media) =>")
         end = self.html.index("const getDocumentDisplayName = (msg) =>", start)
         js_pattern = re.search(r"name\.replace\(/\^(.+?)/, ''\)", self.html[start:end]).group(1)
-        # The names display_filename gives (rust/crates/ta-export/src/media.rs).
+        # The names display_filename gives, by the prefix it strips.
+        media_rs = (CRATES / "ta-export" / "src" / "media.rs").read_text(encoding="utf-8")
+        rust_pattern = re.search(r'static PREFIX: .+?Regex::new\(r"\^(.+?)"\)', media_rs, re.S).group(1)
+        self.assertEqual(rust_pattern.replace("[0-9]", r"\d"), js_pattern.replace("[0-9]", r"\d"))
         for stored, shown in (
             ("import_-1002176572213_1453_holiday.mp4", "holiday.mp4"),  # imported, negative chat
             ("import_7654321_7_holiday.mp4", "holiday.mp4"),  # imported, positive chat
@@ -913,7 +916,7 @@ def test_reaction_ws_case_patches_message_reactions():
     reaction_body = ws_body[reaction_start : ws_body.index("case 'delete':", reaction_start)]
     # Same chat-scope guard as the 'edit' case (ref-addressed frames since v8.0),
     # then the frame's live set replaces the reactions array; an emoji that left
-    # it moves to the reactions taken back (tests/test_removed_reactions_frontend.py).
+    # it moves to the reactions taken back (web/tests/test_removed_reactions_frontend.py).
     assert "selectedChat.value?.ref !== data.chat_ref" in reaction_body
     assert "applyLiveReactions(reactionMsg, data.reactions)" in reaction_body
     apply_start = html.index("const applyLiveReactions = (msg, reactions) =>")

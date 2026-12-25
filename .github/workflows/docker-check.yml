@@ -17,6 +17,7 @@ on:
       - 'pyproject.toml'
       - 'scripts/prepare_viewer_rollback.py'
       - 'web/**'
+      - '!web/tests/**'
       - '.github/workflows/docker-publish*.yml'
       - '.github/workflows/native-release.yml'
 

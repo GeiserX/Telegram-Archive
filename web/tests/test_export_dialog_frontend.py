@@ -2,7 +2,7 @@
 
 import re
 
-from page import INDEX_HTML, rust_strings
+from page import CRATES, INDEX_HTML, rust_strings
 
 # What the export route accepts: MEDIA_KINDS and MAX_FILE_MB_LIMIT in
 # rust/crates/ta-export/src/filters.rs.
@@ -21,6 +21,8 @@ class TestTheDialog:
         assert "exportPlayers.value ? 'true' : 'false'" in body
         assert 'min="1" max="3900"' in template
         assert f"mb <= {MAX_FILE_MB_LIMIT}" in template
+        filters = (CRATES / "ta-export/src/filters.rs").read_text(encoding="utf-8")
+        assert f"pub const MAX_FILE_MB_LIMIT: u64 = {MAX_FILE_MB_LIMIT};" in filters
         # Every kind the route knows, in its order, and all but files ticked.
         kinds = re.findall(r"\{ value: '(\w+)', label: '[^']+', on: (true|false) \}", template)
         assert [name for name, _on in kinds] == list(MEDIA_KINDS)

@@ -8,6 +8,7 @@ on:
     paths:
       - 'rust/**'
       - 'web/**'
+      - '!web/tests/**'
       - 'pyproject.toml'
       - '.github/workflows/rust.yml'
   workflow_dispatch:
