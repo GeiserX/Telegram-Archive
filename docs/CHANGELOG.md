@@ -35,7 +35,7 @@ The Community Applications templates now pin `:9`, but Unraid keeps each install
 ### Fixed
 
 - The listener now applies edits and deletions made in private chats and basic groups while it was disconnected. 9.x lost them. Deletions still need `LISTEN_DELETIONS=true`.
-- When the database is away for a moment, the listener tries a live update again up to five times. 9.x left that update out.
+- When the database is away, the listener tries a live update again for about 25 seconds. 9.x left the update out after about 3 seconds, and at once for some errors.
 - `SYNC_DELETIONS_EDITS` no longer marks messages as deleted when a group or channel only hides them from the account. With `DELETION_MODE=hard`, 9.x removed such messages from the archive.
 - When Telegram sends only part of a person's details, the stored last name, username and phone stay. 9.x cleared them.
 - An HTML import from Telegram Desktop 5 keeps attachments, the text of forwarded messages, polls, places and contacts. It reads one page at a time, goes on after a missing page and warns about it. 9.x stopped at the first missing page without a warning.

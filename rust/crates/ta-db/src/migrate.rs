@@ -59,9 +59,10 @@ impl Migrated {
                     "the PostgreSQL role cannot create an index in the schema {schema}: {skipped}. Run {grant}, then run migrate again"
                 );
             }
-            let grant = if *create { String::new() } else { format!(" and {grant}") };
+            // A new owner must already hold CREATE on the schema, so the grant goes first.
+            let grant = if *create { String::new() } else { format!("{grant} and then ") };
             format!(
-                "the PostgreSQL role does not own the table media_transcripts: {skipped}. Run migrate once as the role that owns the tables, or run ALTER TABLE media_transcripts OWNER TO <this role>{grant}, then run migrate again"
+                "the PostgreSQL role does not own the table media_transcripts: {skipped}. Run migrate once as the role that owns the tables, or run {grant}ALTER TABLE media_transcripts OWNER TO <this role>. Then run migrate again"
             )
         })
     }
@@ -1142,13 +1143,15 @@ mod tests {
         };
         let skipped =
             "skipping 1 optional index; queries on the change feed will be slower (a). Run";
-        let table = format!(
-            "the PostgreSQL role does not own the table media_transcripts: {skipped} migrate once as the role that owns the tables, or run ALTER TABLE media_transcripts OWNER TO <this role>"
-        );
+        let table = |grant: &str| {
+            format!(
+                "the PostgreSQL role does not own the table media_transcripts: {skipped} migrate once as the role that owns the tables, or run {grant}ALTER TABLE media_transcripts OWNER TO <this role>. Then run migrate again"
+            )
+        };
         let grant = "GRANT CREATE ON SCHEMA public TO <this role>";
         let again = ", then run migrate again";
-        assert_eq!(warning(false, true), format!("{table}{again}"));
-        assert_eq!(warning(false, false), format!("{table} and {grant}{again}"));
+        assert_eq!(warning(false, true), table(""));
+        assert_eq!(warning(false, false), table(&format!("{grant} and then ")));
         assert_eq!(
             warning(true, false),
             format!(

@@ -185,14 +185,16 @@ async fn folder_refs_need_the_owner_and_bad_refs_are_repaired(dir: &str) {
     .unwrap();
     let error = dml.migrate().await.unwrap_err();
     assert_eq!(error, Error::FolderRefNotOwner);
-    // One round is enough: the text names both tables and the schema right.
-    for part in [
+    // One round is enough: the text names both tables and the schema right,
+    // which PostgreSQL wants first when no superuser runs the commands.
+    let text = error.to_string();
+    let at = [
+        "GRANT CREATE ON SCHEMA",
         "ALTER TABLE chat_folders OWNER TO",
         "ALTER TABLE media_transcripts OWNER TO",
-        "GRANT CREATE ON SCHEMA",
-    ] {
-        assert!(error.to_string().contains(part), "{error}");
-    }
+    ]
+    .map(|part| text.find(part));
+    assert!(at[0].is_some() && at.is_sorted(), "{text}");
     let index = "SELECT count(*) FROM pg_class WHERE relname='ix_media_transcripts_event_at'";
     let step = async |sql: &'static str| {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
@@ -213,7 +215,7 @@ async fn folder_refs_need_the_owner_and_bad_refs_are_repaired(dir: &str) {
         "{warning}"
     );
     assert!(
-        warning.contains(&format!("{table} and {grant}")),
+        warning.contains(&format!("{grant} and then {table}")),
         "{warning}"
     );
     // A read-only session keeps its own text, whatever the role owns.

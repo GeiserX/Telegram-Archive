@@ -170,7 +170,7 @@ pub enum Error {
     /// PostgreSQL 42501 when v10 adds `chat_folders.ref` at the head. Only
     /// the table's owner can alter it, as 9.x's own Alembic migrations needed.
     #[error(
-        "cannot add the folder reference column to chat_folders: the PostgreSQL role is not the table's owner. Run the upgrade once as the role that owns the tables (the one 9.x migrations used). Or run ALTER TABLE chat_folders OWNER TO <this role>, ALTER TABLE media_transcripts OWNER TO <this role> and GRANT CREATE ON SCHEMA <their schema> TO <this role>: media_transcripts gets a new index"
+        "cannot add the folder reference column to chat_folders: the PostgreSQL role is not the table's owner. Run the upgrade once as the role that owns the tables (the one 9.x migrations used). Or run, in this order, GRANT CREATE ON SCHEMA <their schema> TO <this role>, ALTER TABLE chat_folders OWNER TO <this role> and ALTER TABLE media_transcripts OWNER TO <this role>: media_transcripts gets a new index"
     )]
     FolderRefNotOwner,
     /// A PostgreSQL archive below the head, with tables from other schemas
