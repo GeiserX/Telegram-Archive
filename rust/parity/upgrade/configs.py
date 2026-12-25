@@ -1493,16 +1493,17 @@ def python_projection(c, module, p):
         credentials = "ok"
     except ValueError:
         credentials = "error"
-    proxy = c.telegram_proxy
-    if proxy is not None:
+    settings = c.telegram_proxy
+    proxy = None
+    if settings is not None:
         proxy = {
-            "type": proxy["proxy_type"],
-            "addr": p.secret(proxy["addr"]),
-            "port": proxy["port"],
-            "rdns": proxy.get("rdns"),
-            "username": p.secret(proxy.get("username")),
-            "password": p.secret(proxy.get("password")),
-            "secret": p.secret(proxy.get("secret")),
+            "type": settings["proxy_type"],
+            "addr": p.secret(settings["addr"]),
+            "port": settings["port"],
+            "rdns": settings.get("rdns"),
+            "username": p.secret(settings.get("username")),
+            "password": p.secret(settings.get("password")),
+            "secret": p.secret(settings.get("secret")),
         }
     level = c.log_level
     accounts = []

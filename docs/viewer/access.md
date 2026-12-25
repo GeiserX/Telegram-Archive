@@ -52,7 +52,7 @@ A successful login sets the cookie `viewer_auth`, which is `HttpOnly` and `SameS
 - A session lasts `AUTH_SESSION_DAYS` days, default 30, counted from login, not from last use. The value must be a whole number: anything else stops the viewer at start.
 - A running viewer keeps at most 10 sessions per user in memory. An 11th login ends the oldest one it knows about. At start it loads every stored session, but a session another viewer opens later is counted only once a request uses it here.
 - Sessions live in the database and survive a viewer restart. A sweep every 900 seconds removes expired ones and closes their live connections.
-- A viewer checks each session it holds in memory against the database again once the last check is 60 seconds old. A session ended on another viewer on the same database stops working here within 60 seconds. See [A second viewer](#a-second-viewer).
+- A viewer asks the database about the session at every request. A session ended on another viewer on the same database stops working here at its next request. See [A second viewer](#a-second-viewer).
 - Logging out ends that session and deletes every push subscription of that user. Other browsers of the same user subscribe again on their next load.
 
 !!! warning "Changing the master password does not log anyone out"
@@ -93,7 +93,7 @@ Open the main menu (the three lines at the top of the sidebar), **Admin settings
 - **End every session** logs out everyone, you included. The page returns to the login.
 - **End all but this one** keeps the browser you click it in and logs out everything else, your other browsers included.
 
-Both close the live connections of the ended sessions and delete the push subscriptions of their users. Those users subscribe again after their next login. The audit log records the action as `sessions_ended_all`, or `sessions_ended_all:kept_current` when your session was kept. A second viewer on the same database drops the ended sessions within 60 seconds. See [A second viewer](#a-second-viewer).
+Both close the live connections of the ended sessions and delete the push subscriptions of their users. Those users subscribe again after their next login. The audit log records the action as `sessions_ended_all`, or `sessions_ended_all:kept_current` when your session was kept. A second viewer on the same database refuses the ended sessions at their next request. See [A second viewer](#a-second-viewer).
 
 The same action is the route `POST /api/admin/sessions/end-all`. Only the master may call it: the master login, or a proxy identity listed in `AUTH_PROXY_ADMIN_USERS`. Viewer accounts and share-token sessions get HTTP 403, and so does a request with `X-Viewer-Only: true`. Add `?keep_current=true`, or send the JSON body `{"keep_current": true}`, to keep the session of the cookie you call it with. Without either, your own session ends too:
 
@@ -125,7 +125,7 @@ The master login manages accounts in the viewer itself. Open the main menu, **Ad
 
 ![Admin settings with the viewer accounts](../images/screenshots/admin-settings.png)
 
-Saving a change to a viewer account, or deleting it, ends all of its sessions, closes its live connections and deletes its push subscriptions. The user has to log in again. A second viewer on the same database drops those sessions within 60 seconds. See [A second viewer](#a-second-viewer).
+Saving a change to a viewer account, or deleting it, ends all of its sessions, closes its live connections and deletes its push subscriptions. The user has to log in again. A second viewer on the same database refuses those sessions at their next request. See [A second viewer](#a-second-viewer).
 
 !!! warning "No chats ticked means all chats"
     The form sends an empty **Allowed chats** list as "all chats", and says so under the list. Viewer accounts created through proxy identity start with no chats at all. If you edit one of them and tick nothing, you widen it to every chat. Always tick the chats you mean to grant.
@@ -159,7 +159,7 @@ Each token in the list shows a line such as `2 chats · used 5 times · last use
 
 To end access:
 
-- **Revoke** or **Delete** the token in the list. Either one ends every session the token created and deletes their push subscriptions on this viewer. A second viewer on the same database drops those sessions within 60 seconds. See [A second viewer](#a-second-viewer). Changing its chats or its no-download setting through the API does the same.
+- **Revoke** or **Delete** the token in the list. Either one ends every session the token created and deletes their push subscriptions on this viewer. A second viewer on the same database refuses those sessions at their next request. See [A second viewer](#a-second-viewer). Changing its chats or its no-download setting through the API does the same.
 - Do not rely on expiry for this. Expiry only stops new logins with the token. Sessions it already opened keep working until `AUTH_SESSION_DAYS` runs out.
 
 Each token login checks the presented token against every live token in turn, at about 50 ms per token. Delete tokens you no longer need.
@@ -185,7 +185,7 @@ You can run more than one viewer container against the same archive, for example
 
 - Both read the same database, so viewer accounts, share tokens, sessions, the audit log and the generated Web Push keys are shared. Each viewer applies its own `DISPLAY_CHAT_IDS`, master login and display settings.
 - Browsers send a cookie to every port of a host name. On one host name, a master login on the main viewer is also a master login on the second viewer, and the second viewer only narrows it with its own `DISPLAY_CHAT_IDS`. Give the second viewer its own host name behind the reverse proxy, or use it only for other people.
-- Ending sessions reaches every viewer, the other one within 60 seconds. Editing or deleting an account, revoking a token or [ending every session](#end-every-session) removes the sessions from the database and from the memory of the viewer you use. The other viewer checks each session it holds against the database again once that check is 60 seconds old. The next request after that fails, and the browser returns to the login. A browser there that only keeps a live connection open, with no requests, is closed by the sweep that runs every 900 seconds. If the database cannot be read, the viewer accepts a session it holds only within 30 seconds of its last successful check. After that it answers 503 and keeps the cookie, so nobody is signed out, and an ended session is refused.
+- Ending sessions reaches every viewer, the other one at its next request. Editing or deleting an account, revoking a token or [ending every session](#end-every-session) removes the sessions from the database and from the memory of the viewer you use. The other viewer asks the database about the session at every request, so its next request fails and the browser returns to the login. A browser there that only keeps a live connection open, with no requests, is closed by the sweep that runs every 900 seconds. If the database cannot be read, or PostgreSQL needs longer than 0.2 seconds to answer, the viewer accepts a session it holds only within 30 seconds of its last successful check. After that it waits up to 5 seconds for PostgreSQL. Without an answer it responds with 503 and keeps the cookie, so nobody is signed out, and an ended session is refused.
 - On SQLite the backup sends live events to one address, `VIEWER_HOST` and `VIEWER_PORT`. The second viewer gets none. An open chat there picks up new messages through its 3-second poll only, and it sends no notifications. On PostgreSQL both viewers receive every event.
 
 Upgrade every viewer that shares the database together. A 9.x viewer cannot use the 10.0 session format.

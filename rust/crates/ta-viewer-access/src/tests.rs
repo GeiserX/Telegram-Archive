@@ -3028,3 +3028,199 @@ async fn postgres_login_behind_a_lock_ends_in_time_and_stores_nothing() {
     }
     db.close().await;
 }
+
+/// Lock the login tables, as another program could.
+async fn lock_logins(other: &sqlx::PgPool) -> sqlx::PgTransaction<'static> {
+    let mut lock = other.begin().await.unwrap();
+    sqlx::query(
+        "LOCK TABLE viewer_accounts, viewer_tokens, viewer_sessions IN ACCESS EXCLUSIVE MODE",
+    )
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+    lock
+}
+
+/// While another program locks the login tables, a session confirmed in the
+/// last 30 seconds goes on, and one that ended here stays out, both after a
+/// short wait. Nothing else gets in. When PostgreSQL answers, it decides.
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_lock_on_the_login_tables_holds_up_no_signed_in_page() {
+    let pool = PgPoolOptions::new()
+        .max_connections(15)
+        .acquire_timeout(Duration::from_secs(30))
+        .connect_with(private_postgres())
+        .await
+        .unwrap();
+    let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    logins(&db).await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt)
+         SELECT name,password_hash,salt FROM viewer_accounts,(VALUES ('second'),('third')) n(name)"
+    );
+    let locker = PgPoolOptions::new()
+        .connect_with(private_postgres())
+        .await
+        .unwrap();
+    async fn who(Extension(p): Extension<Principal>) -> Json<Value> {
+        Json(json!(p.no_download))
+    }
+    let routes = || {
+        ta_viewer_admin::management_routes(db.clone())
+            .route("/private", get(who))
+            .route("/ws/updates", get(who))
+    };
+    let a = build(db.clone(), routes(), config());
+    let other = build(db.clone(), routes(), config());
+    // One address may try 15 logins.
+    let address = std::cell::Cell::new(0);
+    let sign_in = async |app: &Router, path: &str, data: &str| {
+        address.set(address.get() + 1);
+        let from = format!("192.0.2.{}", address.get());
+        let cookie = request(app, path, data, &[("x-forwarded-for", &from)], 200)
+            .await
+            .cookie();
+        request(app, "/private", "", &[("cookie", &cookie)], 200).await;
+        cookie
+    };
+    let admin = async |method: &str, path: String, body: &str, cookie: &str| {
+        let req = Request::builder()
+            .method(method)
+            .uri(&path)
+            .header("cookie", cookie)
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(
+                "192.0.2.1:9000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        assert_eq!(a.clone().oneshot(req).await.unwrap().status(), 200);
+    };
+    let page = async |path: &str, cookie: &str, status| {
+        let begun = Instant::now();
+        let reply = request(&a, path, "", &[("cookie", cookie)], status).await;
+        (reply.body, begun.elapsed())
+    };
+    let named = |name: &str| VIEWER.replacen("reader", name, 1);
+    let soon = Duration::from_secs(2);
+
+    // Ended here: the oldest of eleven, by an account edit, by an account
+    // delete, with its share link, and by a logout.
+    let mut masters = Vec::new();
+    for _ in 0..11 {
+        masters.push(sign_in(&a, "/api/login", MASTER).await);
+    }
+    let master = masters.pop().unwrap();
+    let logout = masters.pop().unwrap();
+    let edited = sign_in(&a, "/api/login", &named("second")).await;
+    let deleted = sign_in(&a, "/api/login", &named("third")).await;
+    let revoked = sign_in(&a, "/auth/token", SHARE).await;
+    let id = count!(
+        &db,
+        "SELECT id::BIGINT FROM viewer_accounts WHERE username='second'"
+    );
+    let body = r#"{"is_active":false}"#;
+    admin("PUT", format!("/api/admin/viewers/{id}"), body, &master).await;
+    let id = count!(
+        &db,
+        "SELECT id::BIGINT FROM viewer_accounts WHERE username='third'"
+    );
+    admin("DELETE", format!("/api/admin/viewers/{id}"), "", &master).await;
+    let id = count!(&db, "SELECT id::BIGINT FROM viewer_tokens");
+    let body = r#"{"is_revoked":true}"#;
+    admin("PUT", format!("/api/admin/tokens/{id}"), body, &master).await;
+    request(&a, "/api/logout", "", &[("cookie", &logout)], 200).await;
+    let ended = [&masters[0], &edited, &deleted, &revoked, &logout];
+
+    let reader = sign_in(&a, "/api/login", VIEWER).await;
+    let unknown = sign_in(&other, "/api/login", VIEWER).await;
+    // Another viewer ends this session. This one has not heard of it.
+    let elsewhere = sign_in(&a, "/api/login", VIEWER).await;
+    request(&other, "/api/logout", "", &[("cookie", &elsewhere)], 200).await;
+    // The grant of a stored session changes, and this viewer has not read it.
+    execute!(
+        &db,
+        "UPDATE viewer_sessions SET no_download=1 WHERE username='reader'"
+    );
+
+    page("/private", &master, 200).await;
+    let confirmed = ta_clock::now();
+    let lock = lock_logins(&locker).await;
+    for cookie in [&master, &reader, &elsewhere] {
+        for path in ["/private", "/ws/updates", CHECK] {
+            let (body, took) = page(path, cookie, 200).await;
+            assert!(took < soon, "{path} waited {took:?}");
+            assert!(path != CHECK || body["authenticated"] == true);
+        }
+    }
+    assert_eq!(page("/private", &reader, 200).await.0, false);
+    for cookie in ended {
+        for (path, status) in [("/private", 401), ("/ws/updates", 403), (CHECK, 200)] {
+            let (body, took) = page(path, cookie, status).await;
+            assert!(took < soon, "{path} waited {took:?}");
+            assert!(path != CHECK || body["authenticated"] == false);
+        }
+    }
+    // Many pages at once leave the other queries of a page their connections.
+    let pages: Vec<_> = (0..100)
+        .map(|_| {
+            let (a, cookie) = (a.clone(), master.clone());
+            tokio::spawn(async move {
+                request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
+            })
+        })
+        .collect();
+    let begun = Instant::now();
+    for page in pages {
+        page.await.unwrap();
+    }
+    let answered = begun.elapsed();
+    sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+    let took = begun.elapsed();
+    assert!(
+        took < soon,
+        "answered after {answered:?}, pool after {took:?}"
+    );
+    // The memory never lets in a session it does not know.
+    let waited = tokio::join!(
+        page("/private", &unknown, 503),
+        page("/ws/updates", &unknown, 503),
+        page(CHECK, &unknown, 503),
+    );
+    for (_, took) in [waited.0, waited.1, waited.2] {
+        assert!(took > LOOKUP_DEADLINE - Duration::from_secs(1));
+    }
+    // The memory could end during a short wait: PostgreSQL gets the full time.
+    {
+        let _clock = ta_clock::fix(confirmed + chrono::Duration::milliseconds(29_500));
+        let (_, took) = page("/private", &master, 200).await;
+        assert!(took > LOOKUP_DEADLINE - Duration::from_secs(1), "{took:?}");
+    }
+    // Nor one it confirmed longer ago.
+    {
+        let _clock = ta_clock::fix(ta_clock::now() + chrono::Duration::seconds(31));
+        tokio::join!(
+            page("/private", &master, 503),
+            page("/private", &reader, 503),
+            page("/private", &elsewhere, 503),
+        );
+    }
+
+    // PostgreSQL answers again, and the first answer decides.
+    lock.rollback().await.unwrap();
+    page("/private", &elsewhere, 401).await;
+    assert_eq!(page("/private", &reader, 200).await.0, true);
+    page("/private", &master, 200).await;
+    page("/private", &unknown, 200).await;
+    // An end of every session holds here too, but for the one kept.
+    let all = format!("{END}?keep_current=true");
+    request(&a, &all, "", &[("cookie", &master)], 200).await;
+    let _lock = lock_logins(&locker).await;
+    page("/private", &reader, 401).await;
+    page("/private", &master, 200).await;
+}

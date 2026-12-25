@@ -975,3 +975,146 @@ fn per_account_chats_and_downloaded_media_are_labeled() {
     assert!(stats.contains("Chats (per account)"));
     assert!(stats.contains("Downloaded media"));
 }
+
+/// Runs `test` again as root in its own mount namespace. True in that run.
+/// Only root and the CI runner can do this; the runner may not skip it.
+#[cfg(target_os = "linux")]
+fn as_root(test: &str) -> bool {
+    let root = "TA_TEST_AS_ROOT";
+    if std::env::var_os(root).is_some() {
+        return true;
+    }
+    let ci = std::env::var_os("GITHUB_ACTIONS").is_some();
+    let command = |program: &std::path::Path| {
+        let mut run = std::process::Command::new(if ci { "sudo" } else { "env" });
+        run.args(if ci { &["-n", "env"][..] } else { &[] });
+        run.arg(format!("{root}=1")).args(["unshare", "--mount"]);
+        run.arg(program);
+        run
+    };
+    if !ci && !command("true".as_ref()).output().unwrap().status.success() {
+        eprintln!("skipped: needs root and its own mounts");
+        return false;
+    }
+    passes(command(&std::env::current_exe().unwrap()), test);
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn passes(mut run: std::process::Command, test: &str) {
+    let run = run.args(["--exact", "--nocapture", test]).output().unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && out.contains("1 passed"),
+        "{out}{err}"
+    );
+}
+
+/// 9.x writes into a mounted file, so the folder around it needs no room.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mounted_file_is_written_even_in_a_full_folder() {
+    use std::os::unix::fs::MetadataExt;
+    if !as_root("a_mounted_file_is_written_even_in_a_full_folder") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sh = |script: &str| {
+        let mut run = std::process::Command::new("sh");
+        let run = run.args(["-ec", script]).current_dir(dir.path()).status();
+        assert!(run.unwrap().success(), "{script}");
+    };
+    // One folder holds 16 KB in all, the other shares the disk of the file.
+    sh("mkdir full same; mount -t tmpfs -o size=16k tmpfs full
+        for name in full same; do
+            printf previous >$name.json; : >$name/out.json
+            mount --bind $name.json $name/out.json
+        done");
+    for name in ["full", "same"] {
+        let mut db = Fixture {
+            chats: vec![json!({"id":-3,"title":"x".repeat(100_000)})],
+            error: Some(io::ErrorKind::PermissionDenied),
+            ..Default::default()
+        };
+        let file = dir.path().join(format!("{name}.json"));
+        let output = dir.path().join(name).join("out.json");
+        let unread = (1, "Export failed: permission denied\n".into());
+        assert_eq!(save(&mut db, &output), unread, "{name}");
+        assert_eq!(fs::read(&file).unwrap(), b"previous", "{name}");
+        db.error = None;
+        let inode = file.metadata().unwrap().ino();
+        let (code, err) = save(&mut db, &output);
+        assert_eq!(code, 0, "{name}: {err}");
+        assert_eq!(file.metadata().unwrap().ino(), inode, "{name}");
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(serde_json::from_str::<Value>(&text).is_ok(), "{name}");
+        assert_eq!(fs::read_dir(output.parent().unwrap()).unwrap().count(), 1);
+    }
+    sh("umount full/out.json same/out.json full");
+}
+
+/// An export by root leaves another user's file to that user. Where the system
+/// refuses to give the new file away, `export` writes into the old one. If the
+/// disk has no room for that copy, the new file replaces the old one.
+#[cfg(target_os = "linux")]
+#[test]
+fn replaced_exports_keep_their_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let test = "replaced_exports_keep_their_owner";
+    let mut long = chat();
+    long["title"] = json!("x".repeat(100_000));
+    let mut db = Fixture {
+        chats: vec![long],
+        ..Default::default()
+    };
+    let refused = "TA_TEST_WITHOUT_CHOWN";
+    if let Some(output) = std::env::var_os(refused) {
+        assert_eq!(save(&mut db, output.as_ref()).0, 0);
+        return;
+    }
+    if !as_root(test) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mount = |args: &[&str]| {
+        let mut run = std::process::Command::new(args[0]);
+        let run = run.args(&args[1..]).arg(dir.path()).status();
+        assert!(run.unwrap().success(), "{args:?}");
+    };
+    for case in ["export", "export-chat", "refused", "full"] {
+        // Room for the old file and one export, not for two.
+        if case == "full" {
+            mount(&["mount", "-t", "tmpfs", "-o", "size=160k", "tmpfs"]);
+        }
+        let output = dir.path().join(case);
+        fs::write(&output, "x".repeat(10_000)).unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::chown(&output, Some(1000), Some(1000)).unwrap();
+        let inode = output.metadata().unwrap().ino();
+        let path = output.to_str().unwrap();
+        match case {
+            "export" => assert_eq!(save(&mut db, &output).0, 0),
+            "export-chat" => {
+                assert_eq!(run(&mut db, &["--chat", "abc", "-o", path, "--force"]).0, 0);
+            }
+            _ => {
+                let mut run = std::process::Command::new("setpriv");
+                run.arg("--bounding-set=-chown").env(refused, path);
+                run.arg(std::env::current_exe().unwrap());
+                passes(run, test);
+            }
+        }
+        let after = output.metadata().unwrap();
+        let owner = if case == "full" { 0 } else { 1000 };
+        assert_eq!(
+            (after.uid(), after.gid(), after.mode() & 0o7777),
+            (owner, owner, 0o600),
+            "{case}"
+        );
+        assert_eq!(after.ino() == inode, case == "refused", "{case}");
+        let text = fs::read_to_string(&output).unwrap();
+        assert!(serde_json::from_str::<Value>(&text).is_ok(), "{case}");
+    }
+    mount(&["umount"]);
+}

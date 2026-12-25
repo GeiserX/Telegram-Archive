@@ -382,7 +382,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise Refused(f"tags not in the matrix: {sorted(set(tags) - set(matrix))}")
             commits = trusted_commits(args.repo, pins, tags)
             args.write.write_text(json.dumps(commits, indent=2) + "\n", encoding="utf-8")
-            print(f"trusted source builds: {commits or 'none in this shard'}")
+            pinned = [tag for tag in tags if tag in pins]
+            print(f"trusted source builds: {pinned or 'none in this shard'}")
             return 0
         if args.command == "verify":
             tags = split_tags(args.tags)
