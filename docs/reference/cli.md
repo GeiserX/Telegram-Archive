@@ -42,7 +42,7 @@ export VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000
 
 ## Rust commands
 
-Use `archive-tg [--env-file PATH] [viewer] config check` to validate a service. Add `--strict` to fail on warnings or `--for 9` for rollback diagnostics. `config show --all --json` shows the resolved settings and their sources with secrets masked. `config migrate` prints proposed environment files without changing them. `config docs` prints the reference. `migrate --status` prints the existing database revision without applying migrations.
+Use `archive-tg [--env-file PATH] [viewer] config check` to validate a service. The viewer image also accepts `--env-file` before `viewer`, `config` and `--help`. Add `--strict` to fail on warnings or `--for 9` for rollback diagnostics. `config show --all --json` shows the resolved settings and their sources with secrets masked. `config migrate` prints proposed environment files without changing them. `config docs` prints the reference. `migrate --status` prints the existing database revision without applying migrations.
 
 Only `status --json` and `config show --json` offer a `--json` option for reports. `config check`, `stats` and `list-chats` print text. `export` writes JSON to a file, and `export-chat -o -` can stream a chat as JSON.
 
