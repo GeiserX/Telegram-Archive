@@ -5,7 +5,9 @@ set -eu
 # the viewer role on every native command line:
 #   (no command), viewer      -> archive-tg viewer
 #   config <args>             -> archive-tg viewer config <args>
+#   --help, -h                -> archive-tg viewer --help
 #   --version                 -> archive-tg --version
+# --env-file PATH or --env-file=PATH can stand before each of them.
 # A leading archive-tg or telegram-archive is optional. Other programs in the image, such as
 # sh or check-viewer, run unchanged. Anything else exits 2, so a backup command
 # never runs here. Notices go to stderr and never repeat argument values.
@@ -36,9 +38,17 @@ native=
 case "${1:-}" in
     archive-tg|telegram-archive) shift; native=1 ;;
 esac
+# Take the option off first, so the command behind it meets the same rules. The
+# native parser refuses a missing, empty or repeated PATH.
+env_file=
 case "${1:-}" in
-    ""|viewer) [ $# -eq 0 ] || shift; exec telegram-archive viewer "$@" ;;
-    config) exec telegram-archive viewer "$@" ;;
+    --env-file) [ $# -ge 2 ] || exec telegram-archive viewer "$@"; env_file="--env-file=$2"; shift 2 ;;
+    --env-file=*) env_file=$1; shift ;;
+esac
+[ -z "$env_file" ] || native=1
+case "${1:-}" in
+    ""|viewer) [ $# -eq 0 ] || shift; exec telegram-archive viewer ${env_file:+"$env_file"} "$@" ;;
+    config|--help|-h|--env-file|--env-file=*) exec telegram-archive viewer ${env_file:+"$env_file"} "$@" ;;
     --version) exec telegram-archive "$@" ;;
     uvicorn) [ -z "$native" ] || unsupported; shift ;;
     python|python3)
