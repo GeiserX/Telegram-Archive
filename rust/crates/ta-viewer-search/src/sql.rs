@@ -74,7 +74,6 @@ impl Chats {
               OR (WITH hits AS MATERIALIZED (SELECT FROM media_transcripts WHERE text_search @@ {PG_TSQUERY_FROM_SEARCH})
                   SELECT COUNT(*) FROM (SELECT FROM hits LIMIT {FEW_HITS}+1) n)>{FEW_HITS})"
         );
-        let common = if transcripts { &common } else { "FALSE" };
         // Media of every account count: the chat's index alone answers that.
         let media = |most| {
             format!(
@@ -83,11 +82,16 @@ impl Chats {
             )
         };
         let (tiny, few) = (media(FEW_MEDIA / 10), media(FEW_MEDIA));
+        let by_media = if transcripts {
+            format!("{tiny} OR ({common} AND (cardinality($2)=1 OR {few}))")
+        } else {
+            "FALSE".into()
+        };
         let (accounts, ids, query, by_media) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(array_agg(DISTINCT account_id::bigint), '{{}}'),
                     COALESCE(array_agg(DISTINCT id), '{{}}'),
                     COALESCE({PG_TSQUERY_FROM_SEARCH}::text, ''),
-                    {tiny} OR ({common} AND (cardinality($2)=1 OR {few}))
+                    {by_media}
              FROM chats WHERE ref=ANY($2)"
         )))
         .bind(search)
