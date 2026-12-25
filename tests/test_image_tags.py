@@ -388,9 +388,11 @@ def test_manifest_check(index, args, ok):
 def test_publish_workflow_shape(publish):
     name, workflow = publish
     assert workflow_env(workflow) == {"DOCKER_IMAGE": PUBLISH[name]}
-    build = workflow.split("  build-and-push:\n", 1)[1].split("    steps:", 1)[0]
-    if "    if:" in build:
-        assert "github.ref == 'refs/heads/main'" in build
+    build = workflow.split("  build:\n", 1)[1].split("    steps:", 1)[0]
+    assert re.findall(r"^    if: (.*)$", build, re.M) == [
+        "github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')"
+        " || github.ref == 'refs/heads/main'"
+    ]
     metadata = workflow.split("id: meta\n", 1)[1].split("\n      - name:", 1)[0]
     assert "images: ${{ env.DOCKER_IMAGE }}\n" in metadata
     assert "flavor: latest=false" in metadata
