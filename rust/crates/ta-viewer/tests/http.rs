@@ -88,6 +88,12 @@ async fn page_matches_repository_template_with_all_replacements() {
         .replace("__VIEWER_CHAT_BACKGROUND__", "--viewer-chat-background: url('/static/1_WALL-photo.jpg'); --viewer-chat-tint: linear-gradient(rgb(var(--tg-n950) / 0.55), rgb(var(--tg-n950) / 0.55)); --tg-wall-pattern: none; --tg-wall-gradient: none; --tg-service-bg: rgb(var(--tg-sidebar)); --tg-service-fg: rgb(var(--tg-text)); --tg-float-pill-bg: rgb(var(--tg-sidebar));")
         .replace("__VIEWER_MEDIA_OPEN__", r#"{"file": false, "path": true}"#);
     assert_eq!(body, expected);
+    // A token the viewer does not fill would reach the reader as it is.
+    let left: Vec<&str> = expected
+        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .filter(|word| word.len() > 4 && word.starts_with("__") && word.ends_with("__"))
+        .collect();
+    assert_eq!(left, Vec::<&str>::new());
 }
 
 #[tokio::test]
