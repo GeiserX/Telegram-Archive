@@ -1,46 +1,47 @@
 ## Summary
 
-<!-- Describe the change in 1-2 bullets -->
+<!-- Describe the change in one or two bullets. Use only fake examples. -->
 
 -
 
 ## Type of Change
 
-- [ ] Bug fix (non-breaking change that fixes an issue)
-- [ ] New feature (non-breaking change that adds functionality)
-- [ ] Breaking change (fix or feature that causes existing functionality to change)
+- [ ] Bug fix
+- [ ] New feature
+- [ ] Breaking change
 - [ ] Documentation update
-- [ ] Infrastructure/CI change
+- [ ] Infrastructure or CI change
 
-## Database Changes
+## Archive and Database Changes
 
-- [ ] Schema changes (Alembic migration required)
-- [ ] Data migration script added in `scripts/`
-- [ ] No database changes
+<!-- State what this change deletes, overwrites and forgets, in that order. Say "nothing" where applicable. -->
 
-## Data Consistency Checklist
+-
 
-<!-- Required when modifying database code (see AGENTS.md) -->
+<!-- For database changes, follow the database checklist in docs/development.md. -->
 
-- [ ] All `chat_id` values use marked format (via `_get_marked_id()`)
-- [ ] All datetime values pass through `_strip_tz()` before DB operations
-- [ ] INSERT and UPDATE operations handle the same fields identically
+- [ ] Queries respect account boundaries and use marked chat IDs.
+- [ ] Inserts and updates apply the same conversions, including UTC timestamps.
+- [ ] Schema changes in `ta-db` work on fresh and existing SQLite and PostgreSQL archives, including a second migration.
+- [ ] Any new or wider removal keeps data by default, has a documented setting and has explicit maintainer approval.
 
 ## Testing
 
-- [ ] Tests pass locally (`python -m pytest tests/ -v`)
-- [ ] Linting passes (`ruff check .`)
-- [ ] Formatting passes (`ruff format --check .`)
-- [ ] Manually tested in development environment
+<!-- List the commands you ran, manual checks and any skips. See docs/development.md for CI commands. -->
+
+- [ ] Rust tests, rustfmt and Clippy
+- [ ] Page and repository tests, Ruff lint and format
+- [ ] Strict docs build and site checks
+- [ ] Manual checks
 
 ## Security Checklist
 
-- [ ] No secrets or credentials committed
-- [ ] User input properly validated/sanitized
-- [ ] Authentication/authorization properly checked
+- [ ] No secrets, personal information or private deployment details appear in the changes or PR.
+- [ ] Logs omit message content and hide chat and topic IDs and titles by default.
+- [ ] Inputs are validated and access checks cover authentication and authorization.
 
 ## Deployment Notes
 
-<!-- Any special considerations for deployment? Docker image rebuild needed? -->
+<!-- List any steps an operator must take. -->
 
 -

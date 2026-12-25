@@ -1,9 +1,9 @@
 # Rehearse the upgrade from Python 9.14.2
 
-Keep Python as the default. Evaluate the native archiver and viewer together
-on a writable copy. Keep a separate, untouched recovery point. Switching
-back means restoring that point, so later writes need separate reconciliation.
-This opt-in procedure assumes no published native image or release decision.
+For an in-place upgrade, follow [Upgrading to 10.0](../operations/upgrading.md#upgrading-to-100).
+This rehearsal uses the Rust backup and viewer on a writable copy.
+Keep a separate, untouched recovery point. Reconcile later writes separately
+if you restore that point.
 
 ## Check for blockers
 
@@ -11,11 +11,12 @@ This opt-in procedure assumes no published native image or release decision.
   secrets and the `dd` prefix. Keep Python for FakeTLS.
   SOCKS5 has no separate remote DNS control in
   this transport. Local tests use a simulated proxy.
-- **Python callers** still need the Python package for imports such as
-  `run_backup(config, client=...)`, module commands, or the ASGI app. The
-  candidate images include no Python API bridge.
-- **Owner authorization** requires a fresh native store for each account.
-  If an owner cannot authorize, keep that installation on Python.
+- **Python callers** can use `run_backup()` from the 10.x wheel.
+  Stay on 9.x if you need a custom Telegram client, `Config`,
+  `TelegramBackup` or the ASGI app. The native images have no Python runtime.
+- **Existing logins** import automatically on the first backup or scheduler
+  run after you stop 9.x. This isolated rehearsal keeps the original sessions
+  separate. A live test on the copy needs a fresh login for each account.
 - **Storage** must support the archive's links, permissions, and locking.
   Stop on an unknown revision, failed migration, or unexplained discrepancy.
   Never edit the revision stamp to get past an error.
@@ -319,12 +320,11 @@ installation stopped and recoverable throughout the change.
 | `SESSION_DIR` | Defaults to the sibling `/data/session` with the standard layout. Give native capture its own private, writable directory. |
 | CLI `--data-dir ROOT` | Sets `BACKUP_PATH=ROOT/backups` and `SESSION_DIR=ROOT/session`. It overrides a custom session directory and leaves database overrides in effect. |
 
-For a checkout containing the candidate Dockerfiles, build from the
-repository root. Use local tags for both images.
+Build both images from the root of the v10 checkout. Use local tags.
 
 ```sh
-docker buildx build --load -f rust/docker/Dockerfile --target backup -t ta-backup:local .
-docker buildx build --load -f rust/docker/Dockerfile --target viewer -t ta-viewer:local .
+docker buildx build --load -f Dockerfile --target backup -t ta-backup:local .
+docker buildx build --load -f Dockerfile --target viewer -t ta-viewer:local .
 docker run --rm --network none ta-backup:local --help
 ```
 
@@ -341,7 +341,7 @@ The backup wrapper sets `TA_CONTAINER_MIGRATE=1`. After parsing arguments,
 the CLI migrates the resolved target before commands such as `stats` and
 the default `schedule`. Help, parse errors, `auth` and `check-health` skip
 migration. Explicit `migrate` runs once. Use it first with exclusive access.
-Both native backup images translate `python -m telegram_archive` and
+The backup entrypoint translates `python -m telegram_archive` and
 `python -m src` prefixes and their `.setup_auth` forms for login. The
 `check-heartbeat` executable aliases `telegram-archive check-health`.
 
