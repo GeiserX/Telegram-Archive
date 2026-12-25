@@ -24,6 +24,7 @@ from typing import Any
 import ijson
 
 from .db import DatabaseAdapter, close_database, get_adapter, init_database
+from .db.cleaning import log_set_aside, setting_aside
 from .db.models import DEFAULT_ACCOUNT_ID, account_metadata_key
 from .media_integrity import image_header_size
 from .message_utils import build_media_filename, utcnow_naive
@@ -1137,6 +1138,9 @@ class TelegramImporter:
             msg_id = msg.get("id")
             if msg_id is None:
                 continue
+            if isinstance(msg_id, int) and abs(msg_id) >= 2**63:
+                logger.warning("Skipping a message whose id is out of range")
+                continue
 
             msg_type = msg.get("type", "message")
 
@@ -1152,11 +1156,12 @@ class TelegramImporter:
                 # The export's "from" is one display string. It creates a missing
                 # user and fills a nameless one, and never replaces the names the
                 # archive captured (the message keeps it as sender_name anyway).
-                existing_user = await self.db.get_user_by_id(sender_id)
-                if existing_user is None:
-                    await self.db.upsert_user({"id": sender_id, "first_name": sender_name or ""})
-                elif sender_name and not _has_archived_name(existing_user, ("first_name", "last_name")):
-                    await self.db.upsert_user({"id": sender_id, "first_name": sender_name})
+                with setting_aside("sender", chat_id, msg_id):
+                    existing_user = await self.db.get_user_by_id(sender_id)
+                    if existing_user is None:
+                        await self.db.upsert_user({"id": sender_id, "first_name": sender_name or ""})
+                    elif sender_name and not _has_archived_name(existing_user, ("first_name", "last_name")):
+                        await self.db.upsert_user({"id": sender_id, "first_name": sender_name})
 
             if msg_type == "service":
                 text = _build_service_text(msg)
@@ -1263,14 +1268,18 @@ class TelegramImporter:
 
             if len(batch) >= BATCH_SIZE:
                 if not dry_run:
+                    pending = len(batch)
                     media_count += await self._flush_batch(batch, media_batch)
+                    msg_count -= pending - len(batch)
                 batch.clear()
                 media_batch.clear()
                 denominator = f"/{total}" if total is not None else ""
                 logger.info(f"  Progress: {msg_count}{denominator} messages")
 
         if batch and not dry_run:
+            pending = len(batch)
             media_count += await self._flush_batch(batch, media_batch)
+            msg_count -= pending - len(batch)
 
         if not dry_run and msg_count > 0:
             # Advance the sweep cursor only when the export demonstrably covers
@@ -1307,13 +1316,21 @@ class TelegramImporter:
         messages: list[dict[str, Any]],
         media: list[dict[str, Any]],
     ) -> int:
-        """Flush a batch of messages and media to the database."""
-        await self.db.insert_messages_batch(messages, account_id=self.account_id)
+        """Flush a batch of messages and media to the database.
+
+        A message the database refuses for its value is logged and taken out of ``messages``.
+        """
+        refused = await self.db.insert_messages_batch(messages, account_id=self.account_id) or {}
+        for message_id, reason in refused.items():
+            log_set_aside("message", messages[0]["chat_id"], message_id, reason)
+        messages[:] = [m for m in messages if m["id"] not in refused]
         copied = 0
 
         for m in media:
             source = m.pop("_source")
             dest = m.pop("_dest")
+            if m["message_id"] in refused:
+                continue
 
             # The sweep may already have archived this message's media under
             # its own id — including by ADOPTING an earlier run's import row
@@ -1339,7 +1356,8 @@ class TelegramImporter:
                 logger.warning("Skipping imported media after a filesystem error (%s)", type(exc).__name__)
                 continue
 
-            await self.db.insert_media(m, account_id=self.account_id)
-            copied += 1
+            with setting_aside("file row", m["chat_id"], m["message_id"]):
+                await self.db.insert_media(m, account_id=self.account_id)
+                copied += 1
 
         return copied

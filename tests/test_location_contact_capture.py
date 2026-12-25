@@ -40,7 +40,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from test_listener_extended import _make_listener_with_handlers  # noqa: E402
 
-from telegram_archive.db.adapter import _keep_archived_payloads  # noqa: E402
+from telegram_archive.db.adapter import (
+    SenderSource,
+    _keep_archived_payloads,  # noqa: E402
+)
 from telegram_archive.db.models import Message  # noqa: E402
 from telegram_archive.message_utils import (  # noqa: E402
     MEDIA_PAYLOAD_KEYS,
@@ -629,7 +632,12 @@ async def test_a_reply_names_a_card_with_no_media_row(real_adapter):
         reply = _row(reply_id, {}, text="thanks")
         reply["reply_to_msg_id"] = target
         await real_adapter.insert_message(reply, account_id=1)
-    rows = {m["id"]: m for m in await real_adapter.get_messages_paginated(CHAT_ID, limit=10, account_id=1)}
+    rows = {
+        m["id"]: m
+        for m in await real_adapter.get_messages_paginated(
+            CHAT_ID, limit=10, account_id=1, senders=SenderSource.ARCHIVE
+        )
+    }
     assert rows[23]["reply_to_media_type"] == "venue"
     assert rows[23]["reply_to_media_title"] == "Demo Cafe"
     assert rows[24]["reply_to_media_type"] == "contact"
@@ -642,7 +650,10 @@ async def test_the_viewer_export_carries_the_card_payloads(real_adapter):
         _row(31, {"geo": {"lat": 1.0, "long": 2.0}, "entities": [{"type": "bold"}]}), account_id=1
     )
     await real_adapter.insert_message(_row(32, {}, text="plain"), account_id=1)
-    exported = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1)}
+    exported = {
+        m["id"]: m
+        async for m in real_adapter.get_messages_for_export(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
+    }
     assert exported[31]["media_payload"] == {"geo": {"lat": 1.0, "long": 2.0}}
     assert "media_payload" not in exported[32]
 
@@ -659,6 +670,6 @@ def test_a_metadata_only_row_gets_no_media_url(monkeypatch, tmp_path):
         {"id": 1, "sender_id": 1, "media": {"id": "m1", "type": "contact", "file_path": f"{CHAT_ID}/1.bin"}},
         {"id": 2, "sender_id": 1, "media": {"id": "m2", "type": "photo", "file_path": f"{CHAT_ID}/2.jpg"}},
     ]
-    main._attach_message_payload_urls(messages, chat)
+    main._attach_message_payload_urls(messages, chat, main._get_cached_avatar_path)
     assert messages[0]["media"]["url"] is None
     assert messages[1]["media"]["url"]

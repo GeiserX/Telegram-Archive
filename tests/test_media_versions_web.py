@@ -180,7 +180,7 @@ async def test_the_current_media_url_changes_when_an_edit_replaces_it(main_mod, 
     async def current_url() -> str:
         media = await real_adapter.get_media_for_message(CHAT_ID, MESSAGE_ID + 1, "photo", account_id=1)
         messages = [{"id": MESSAGE_ID + 1, "sender_id": None, "media": dict(media)}]
-        main_mod._attach_message_payload_urls(messages, chat)
+        main_mod._attach_message_payload_urls(messages, chat, main_mod._get_cached_avatar_path)
         return messages[0]["media"]["url"]
 
     await _replaced(real_adapter)

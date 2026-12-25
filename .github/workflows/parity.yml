@@ -18,6 +18,12 @@ on:
       - '.github/workflows/parity.yml'
   workflow_dispatch:
 
+# A newer push to a pull request or branch cancels the run it replaces. Each run
+# on main gets its own group, so it is never cancelled or dropped while queued.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
@@ -53,6 +59,12 @@ jobs:
         run: uv run --no-sync python -m rust.parity.backup
       - name: Compare independent Python viewers
         run: uv run --no-sync python -m rust.parity.viewer --self-check --inventory
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          # Pull requests read the cache from main. Their own copies would only
+          # fill the repository's cache quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compare interrupted writes and recovery with Python
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked -p ta-cli -p ta-backup --bins

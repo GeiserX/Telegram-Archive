@@ -16,7 +16,7 @@ import pytest
 from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.models import MessageVersion
 from telegram_archive.export_backup import BackupExporter
 
@@ -96,7 +96,10 @@ def _edit_after_first_read(adapter, method: str):
 class TestViewerExport:
     async def test_marks_deleted_and_edited_messages_with_every_kept_version(self, real_adapter):
         await _seed(real_adapter)
-        exported = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)}
+        exported = {
+            m["id"]: m
+            async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        }
 
         edited = exported[1]
         assert edited["text"] == "final text"
@@ -142,14 +145,19 @@ class TestViewerExport:
                 },
                 account_id=1,
             )
-        viewer = {m["id"]: m["edit_hide"] async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)}
+        viewer = {
+            m["id"]: m["edit_hide"]
+            async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        }
         command = {m["id"]: m["edit_hide"] for m in await real_adapter.get_messages_for_backup_export(CHAT)}
         assert viewer == {6: 1, 7: 0, 8: None}
         assert viewer == command
 
     async def test_unscoped_export_gives_each_account_its_own_versions(self, real_adapter):
         await _seed(real_adapter)
-        exported = [m async for m in real_adapter.get_messages_for_export(CHAT) if m["id"] == 1]
+        exported = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, senders=SenderSource.ARCHIVE) if m["id"] == 1
+        ]
         by_text = {m["text"]: [v["text"] for v in m["versions"]] for m in exported}
         assert by_text == {
             "final text": ["first draft", "second draft"],
@@ -161,7 +169,7 @@ class TestViewerExport:
         await _seed(real_adapter)
         await _message(real_adapter, 5, "account one draft")
         await real_adapter.update_message_text(CHAT, 5, "account one final", FIRST_EDIT, account_id=1)
-        exported = [m async for m in real_adapter.get_messages_for_export(CHAT)]
+        exported = [m async for m in real_adapter.get_messages_for_export(CHAT, senders=SenderSource.ARCHIVE)]
         by_text = {m["text"]: [v["text"] for v in m["versions"]] for m in exported}
         assert by_text["account one final"] == ["account one draft"]
         assert by_text["other account final"] == ["other account draft"]
@@ -170,7 +178,9 @@ class TestViewerExport:
     async def test_versions_stay_on_their_message_when_date_order_and_id_order_disagree(self, real_adapter):
         """Imported history has old dates on high ids: message 5 is listed before message 4."""
         await _seed_date_order_against_id_order(real_adapter)
-        exported = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        exported = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         assert [(m["id"], [v["text"] for v in m["versions"]]) for m in exported] == [
             (5, ["five, first text"]),
             (4, ["four, first text"]),
@@ -186,7 +196,9 @@ class TestViewerExport:
 
         desynced = patch.object(real_adapter, "_versions_of_messages_query", by_version_id)
         with desynced, pytest.raises(RuntimeError, match="out of step"):
-            _ = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+            _ = [
+                m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+            ]
 
     async def test_a_windowed_export_keeps_versions_dated_after_the_window(self, real_adapter):
         """The window picks messages by their date; a message in it keeps all its versions."""
@@ -195,7 +207,12 @@ class TestViewerExport:
         await _message(real_adapter, 4, "inside", when=SENT + timedelta(minutes=30))
         await real_adapter.update_message_text(CHAT, 4, "edited later", SENT + timedelta(days=2), account_id=1)
         await real_adapter.update_message_text(CHAT, 4, "edited again", SENT + timedelta(days=3), account_id=1)
-        exported = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, **window)]
+        exported = [
+            m
+            async for m in real_adapter.get_messages_for_export(
+                CHAT, account_id=1, **window, senders=SenderSource.ARCHIVE
+            )
+        ]
         assert [(m["id"], [v["text"] for v in m["versions"]]) for m in exported] == [(4, ["inside", "edited later"])]
 
     async def test_only_the_current_messages_versions_are_read_into_memory(self, real_adapter):
@@ -213,7 +230,7 @@ class TestViewerExport:
                 )
         counted = patch.object(DatabaseAdapter, "_export_version_dict", wraps=DatabaseAdapter._export_version_dict)
         with counted as built:
-            stream = real_adapter.get_messages_for_export(CHAT, account_id=1)
+            stream = real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
             exported = [await anext(stream)]
             assert built.call_count == 2  # message 1's versions, none of message 2's yet
             exported.append(await anext(stream))
@@ -225,7 +242,10 @@ class TestViewerExport:
     async def test_versions_come_in_telegram_date_order_not_capture_order(self, real_adapter):
         await _seed(real_adapter)
         await _store_backfilled_version(real_adapter, 1, "backfilled", SENT - timedelta(minutes=1))
-        exported = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)}
+        exported = {
+            m["id"]: m
+            async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        }
         assert [v["text"] for v in exported[1]["versions"]] == ["backfilled", "first draft", "second draft"]
 
     async def test_versions_with_one_date_come_in_the_order_the_archive_stored_them(self, real_adapter):
@@ -234,7 +254,10 @@ class TestViewerExport:
         earlier = SENT - timedelta(minutes=1)
         await _store_backfilled_version(real_adapter, 1, "stored second", earlier, row_id=900002)
         await _store_backfilled_version(real_adapter, 1, "stored first", earlier, row_id=900001)
-        exported = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)}
+        exported = {
+            m["id"]: m
+            async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        }
         assert [v["text"] for v in exported[1]["versions"]] == [
             "stored first",
             "stored second",
@@ -248,7 +271,9 @@ class TestViewerExport:
             await real_adapter.insert_media(
                 {"id": media_id, "message_id": 1, "chat_id": CHAT, "type": "photo"}, account_id=1
             )
-        exported = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        exported = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         assert [(m["id"], len(m["media"]), [v["text"] for v in m["versions"]]) for m in exported] == [
             (1, 2, ["first draft", "second draft"]),
             (2, 0, []),
@@ -266,7 +291,10 @@ class TestViewerExport:
         """
         await _seed(real_adapter)
         with _edit_after_first_read(real_adapter, "stream"):
-            exported = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)}
+            exported = {
+                m["id"]: m
+                async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+            }
         plain = exported[3]
         assert (plain["text"], plain["edit_date"], plain["versions"]) == ("never changed", None, [])
 

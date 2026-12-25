@@ -21,6 +21,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
+from .db.base import database_error_reason
+
 logger = logging.getLogger(__name__)
 
 # Teardown bound for the LISTEN connection: close() on a dead TCP socket waits
@@ -450,7 +452,7 @@ class RealtimeListener:
                 # cancellation.
                 raise
             except Exception as e:
-                logger.error(f"PostgreSQL LISTEN error: {e}")
+                logger.error(f"PostgreSQL LISTEN error: {database_error_reason(e, url)}")
                 await asyncio.sleep(5)  # Retry after 5 seconds
             finally:
                 # Always tear down the connection, even when CancelledError or

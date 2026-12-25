@@ -354,7 +354,7 @@ class TestViewer:
 
         chat = web_main.ChatContext(account_id=1, chat_id=GROUP, ref=ref, type="group")
         message = {"id": 11, "sender_id": GROUP}
-        web_main._attach_message_payload_urls([message], chat)
+        web_main._attach_message_payload_urls([message], chat, web_main._get_cached_avatar_path)
         assert message["sender_avatar_url"] == f"/media/avatar/{ref}/11"
 
     async def test_another_channel_as_sender_gets_no_avatar(self, viewer, tmp_path):
@@ -385,7 +385,7 @@ class TestViewer:
 
         chat = web_main.ChatContext(account_id=1, chat_id=GROUP, ref=ref, type="group")
         message = {"id": 12, "sender_id": other}
-        web_main._attach_message_payload_urls([message], chat)
+        web_main._attach_message_payload_urls([message], chat, web_main._get_cached_avatar_path)
         assert message["sender_avatar_url"] is None
 
     async def test_photo_recorded_before_its_file_lands_is_served_once_downloaded(self, viewer, tmp_path):

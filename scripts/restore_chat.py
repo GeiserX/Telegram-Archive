@@ -207,10 +207,12 @@ async def restore_chat(
     logger.info(f"Source chat: {chat_name} (ID: {source_chat_id})")
     logger.info(f"Destination: {'Same chat' if source_chat_id == dest_chat_id else dest_chat_id}")
 
+    from telegram_archive.db.adapter import SenderSource
+
     # Get messages from backup (with media info)
     logger.info("Loading messages from backup...")
     messages = []
-    async for msg in db.get_messages_for_export(source_chat_id, include_media=True):
+    async for msg in db.get_messages_for_export(source_chat_id, include_media=True, senders=SenderSource.ARCHIVE):
         messages.append(msg)
 
     if not messages:

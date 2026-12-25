@@ -18,7 +18,7 @@ import secrets
 import shlex
 import time
 import traceback
-from collections.abc import AsyncGenerator, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -51,8 +51,10 @@ from ..db.adapter import (
     PER_ACCOUNT_CHAT_MEDIA_BYTES_KEY,
     PER_ACCOUNT_CHAT_MEDIA_COUNTS_KEY,
     ChatScope,
+    SenderSource,
     parse_account_chat_stats_key,
     parse_entitlement_column,
+    sender_source_for,
 )
 from ..db.models import PRIVATE_CHAT_TYPE, TRANSCRIPT_OPEN_STATUSES
 from ..message_utils import (
@@ -398,6 +400,16 @@ async def _broadcast_chat_row(chat_id: int, account_id: int | None = None) -> di
     return chat
 
 
+async def _account_sender_name(sender_id: Any, account_id: int | None) -> str | None:
+    """The sender's name from the private chat ``account_id`` holds with them, or None."""
+    if not isinstance(sender_id, int) or isinstance(sender_id, bool) or sender_id <= 0 or account_id is None:
+        return None
+    row = await db.get_chat_by_id(sender_id, account_id=account_id)
+    if not row:
+        return None
+    return resolve_sender_display_name(None, row.get("first_name"), row.get("last_name"), row.get("username"))
+
+
 async def handle_realtime_notification(payload: dict):
     """Handle real-time notifications and broadcast to WebSocket clients + push notifications."""
     notification_type = payload.get("type")
@@ -457,12 +469,14 @@ async def handle_realtime_notification(payload: dict):
                 message.get("last_name"),
                 message.get("username"),
             )
+            account_sender_name = sender_name
             if sender_name is None and message.get("sender_id") and db:
                 sender = await db.get_user_by_id(message.get("sender_id"))
                 if sender:
                     sender_name = resolve_sender_display_name(
                         None, sender.get("first_name"), sender.get("last_name"), sender.get("username")
                     )
+                account_sender_name = await _account_sender_name(message.get("sender_id"), chat.get("account_id"))
             sender_name = sender_name or ""
 
             await push_manager.notify_new_message(
@@ -473,6 +487,7 @@ async def handle_realtime_notification(payload: dict):
                 message_text=message.get("text", "") or "[Media]",
                 message_id=message.get("id", 0),
                 account_id=chat.get("account_id"),
+                account_sender_name=account_sender_name or "",
             )
 
     elif notification_type == "edit":
@@ -1027,6 +1042,11 @@ def _chat_visible(user: UserContext, chat: dict) -> bool:
     sessions whose grant is a set (masters carry None).
     """
     return _chat_scope(user).allows(chat)
+
+
+async def _sender_source(user: UserContext) -> SenderSource:
+    """Where ``user`` reads sender details from, decided from the grant alone (``sender_source_for``)."""
+    return await sender_source_for(db, user.allowed_accounts, user.allowed_chat_refs)
 
 
 def _user_is_restricted(user: UserContext) -> bool:
@@ -1985,6 +2005,11 @@ class GatedFileResponse(FileResponse):
     file read is cut short. Touching the path here would put a second
     filesystem call on a value the routes derive from the request, which the
     containment checks in the routes already bound.
+
+    An ``etag`` from the caller names the file where one URL can answer with
+    different files. It is then the only validator: a date says nothing about
+    which file a kept copy is, so none is sent and none is accepted, neither
+    for a 304 nor to complete a partial copy (``If-Range``).
     """
 
     def __init__(
@@ -1992,14 +2017,31 @@ class GatedFileResponse(FileResponse):
         path: str | os.PathLike[str],
         media_type: str | None = None,
         cache_control: str = GATED_MEDIA_CACHE_CONTROL,
+        etag: str | None = None,
     ) -> None:
-        super().__init__(path, media_type=media_type, headers={"Cache-Control": cache_control})
+        headers = {"Cache-Control": cache_control}
+        if etag is not None:
+            headers["ETag"] = etag
+        super().__init__(path, media_type=media_type, headers=headers)
+        self._only_etag = etag
+
+    def _without_date_validators(self, scope: Scope) -> Scope:
+        """``scope`` without a condition that a date, or another file's ETag, could satisfy."""
+        dropped = {b"if-modified-since"}
+        if Headers(scope=scope).get("if-range", self._only_etag) != self._only_etag:
+            dropped |= {b"if-range", b"range"}
+        return {**scope, "headers": [(name, value) for name, value in scope["headers"] if name.lower() not in dropped]}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         conditional = scope.get("method", "") in ("GET", "HEAD")
+        if self._only_etag is not None:
+            scope = self._without_date_validators(scope)
         request_headers = Headers(scope=scope)
 
         async def gate(message: Message) -> None:
+            if self._only_etag is not None and message["type"] == "http.response.start":
+                kept = [(name, value) for name, value in message["headers"] if name.lower() != b"last-modified"]
+                message = {**message, "headers": kept}
             if conditional and message["type"] == "http.response.start" and message["status"] == 200:
                 response_headers = Headers(raw=message["headers"])
                 if _is_not_modified(request_headers, response_headers):
@@ -2017,8 +2059,14 @@ class GatedFileResponse(FileResponse):
             return
 
 
-def _avatar_file_response(avatar_path: str):
-    """Serve an avatars/ file with the containment avatars always had."""
+def _avatar_file_response(avatar_path: str, *, senders: SenderSource):
+    """Serve an avatars/ file with the containment avatars always had.
+
+    The default validator is built from the file's time and size. With
+    ``SenderSource.ACCOUNT`` it names the photo itself and is the only one,
+    because one URL can then mean another photo than the copy a browser
+    already holds.
+    """
     checked = _checked_media_path(avatar_path)
     # Containment twice over: the lexical check first (normpath + prefix, the
     # form static analysis reads as a path sanitizer), then the resolved one
@@ -2033,7 +2081,10 @@ def _avatar_file_response(avatar_path: str):
         raise HTTPException(status_code=404, detail="File not found")
     if not resolved.is_relative_to(_media_root) or not resolved.is_file():
         raise HTTPException(status_code=404, detail="File not found")
-    return GatedFileResponse(resolved)
+    if senders is SenderSource.ARCHIVE:
+        return GatedFileResponse(resolved)
+    photo = hashlib.sha256(resolved.name.encode()).hexdigest()[:32]
+    return GatedFileResponse(resolved, etag=f'"photo-{photo}"')
 
 
 # Sender resolution for /media/avatar/{chat_ref}/{message_id}: one indexed
@@ -2114,7 +2165,9 @@ def _sender_avatar_kind(sender_id: int | None, chat: ChatContext) -> str | None:
 
 
 @app.get("/media/avatar/{chat_ref}/{message_id}")
-async def serve_sender_avatar(message_id: int, chat: ChatContext = Depends(require_chat)):
+async def serve_sender_avatar(
+    message_id: int, chat: ChatContext = Depends(require_chat), user: UserContext = Depends(require_auth)
+):
     """Serve the avatar of the sender of one message in an entitled chat.
 
     Addressed by (chat ref, message id) so no user id appears in the URL — for
@@ -2130,6 +2183,9 @@ async def serve_sender_avatar(message_id: int, chat: ChatContext = Depends(requi
     kind = _sender_avatar_kind(sender_id, chat)
     if kind is None:
         raise HTTPException(status_code=404, detail="File not found")
+    senders = await _sender_source(user)
+    if senders is not SenderSource.ARCHIVE:
+        return await _recorded_avatar_response(chat.account_id, sender_id, kind)
     # The photo this chat's account sees for the sender, when it holds a DM
     # with them (or for the chat itself, when the group is the sender); any
     # other sender keeps the newest-file fallback.
@@ -2139,7 +2195,33 @@ async def serve_sender_avatar(message_id: int, chat: ChatContext = Depends(requi
     avatar_path = _get_cached_avatar_path(sender_id, kind, photo_id)
     if not avatar_path:
         raise HTTPException(status_code=404, detail="File not found")
-    return _avatar_file_response(avatar_path)
+    return _avatar_file_response(avatar_path, senders=senders)
+
+
+async def _recorded_avatar_paths(wanted: Iterable[tuple[int, int, str]]) -> dict[tuple[int, int], str]:
+    """The photo file each account recorded for an id, keyed by ``(account_id, id)``.
+
+    ``wanted`` yields ``(account_id, id, kind)``. The avatar folder holds the
+    photos of every account and a file name does not say whose it is, so only
+    the ids the account itself recorded are looked up. The bytes routes and the
+    links in the lists all answer from here with ``SenderSource.ACCOUNT``.
+    """
+    kinds = {(account_id, chat_id): kind for account_id, chat_id, kind in wanted}
+    recorded = await db.get_recorded_avatar_photos(kinds)
+    paths: dict[tuple[int, int], str] = {}
+    for key, photo_ids in recorded.items():
+        path = next(filter(None, (_exact_avatar_path(key[1], kinds[key], photo_id) for photo_id in photo_ids)), None)
+        if path:
+            paths[key] = path
+    return paths
+
+
+async def _recorded_avatar_response(account_id: int, chat_id: int, kind: str):
+    """Serve the photo ``account_id`` recorded for ``chat_id``, or 404."""
+    avatar_path = (await _recorded_avatar_paths([(account_id, chat_id, kind)])).get((account_id, chat_id))
+    if not avatar_path:
+        raise HTTPException(status_code=404, detail="File not found")
+    return _avatar_file_response(avatar_path, senders=SenderSource.ACCOUNT)
 
 
 async def _avatar_removals_for(rows) -> set[tuple[int, int]]:
@@ -2162,6 +2244,33 @@ async def _avatar_removals_for(rows) -> set[tuple[int, int]]:
     return removed if isinstance(removed, set) else set()
 
 
+async def _chat_avatar_urls(rows: list[tuple], senders: SenderSource) -> list[str | None]:
+    """The avatar URL of each ``(account_id, chat_id, type, ref, recorded_photo_id)`` row, or None.
+
+    The bytes route re-resolves at serve time by the same rule; this only
+    decides whether the viewer renders an <img> at all.
+    """
+    if senders is SenderSource.ARCHIVE:
+        removed = await _avatar_removals_for((account_id, chat_id, photo) for account_id, chat_id, _, _, photo in rows)
+        return [
+            _chat_avatar_url(chat_id, chat_type, ref, photo, seen_removed=(account_id, chat_id) in removed)
+            for account_id, chat_id, chat_type, ref, photo in rows
+        ]
+    try:
+        paths = await _recorded_avatar_paths(
+            (account_id, chat_id, chat_type or "private")
+            for account_id, chat_id, chat_type, _, _ in rows
+            if isinstance(account_id, int) and isinstance(chat_id, int)
+        )
+    except Exception as e:
+        logger.error(f"Error reading recorded avatars: {type(e).__name__}")
+        return [None] * len(rows)
+    return [
+        f"/media/avatar/{ref}" if ref and (account_id, chat_id) in paths else None
+        for account_id, chat_id, _, ref, _ in rows
+    ]
+
+
 async def _avatar_seen_removed(chat_id: int, account_id: int) -> bool:
     """Whether ``account_id``'s latest avatar sighting for ``chat_id`` is a removal.
 
@@ -2174,7 +2283,11 @@ async def _avatar_seen_removed(chat_id: int, account_id: int) -> bool:
 
 
 @app.get("/media/avatar/{chat_ref}")
-async def serve_chat_avatar(chat: ChatContext = Depends(require_chat), photo_id: int | None = Query(None)):
+async def serve_chat_avatar(
+    chat: ChatContext = Depends(require_chat),
+    photo_id: int | None = Query(None),
+    user: UserContext = Depends(require_auth),
+):
     """Serve a chat's avatar, addressed by its ref alone.
 
     ``photo_id`` asks for one earlier photo. It is served only when this
@@ -2184,6 +2297,7 @@ async def serve_chat_avatar(chat: ChatContext = Depends(require_chat), photo_id:
     if not _media_root:
         raise HTTPException(status_code=404, detail="Media directory not configured")
 
+    senders = await _sender_source(user)
     recorded = await db.get_avatar_photo_id(chat.chat_id, account_id=chat.account_id)
     if photo_id is not None:
         if photo_id != recorded:
@@ -2193,14 +2307,16 @@ async def serve_chat_avatar(chat: ChatContext = Depends(require_chat), photo_id:
         avatar_path = _exact_avatar_path(chat.chat_id, chat.type or "private", photo_id)
         if not avatar_path:
             raise HTTPException(status_code=404, detail="File not found")
-        return _avatar_file_response(avatar_path)
+        return _avatar_file_response(avatar_path, senders=senders)
 
+    if senders is not SenderSource.ARCHIVE:
+        return await _recorded_avatar_response(chat.account_id, chat.chat_id, chat.type or "private")
     if recorded is None and await _avatar_seen_removed(chat.chat_id, chat.account_id):
         raise HTTPException(status_code=404, detail="File not found")
     avatar_path = _get_cached_avatar_path(chat.chat_id, chat.type or "private", recorded)
     if not avatar_path:
         raise HTTPException(status_code=404, detail="File not found")
-    return _avatar_file_response(avatar_path)
+    return _avatar_file_response(avatar_path, senders=senders)
 
 
 # Custom (premium) emoji. A file is named after its document id and never
@@ -2520,11 +2636,15 @@ async def search_messages(
         raise HTTPException(status_code=500, detail="Internal server error")
 
     await _mask_unentitled_sender_accounts(payload["results"], user)
-    removed = await _avatar_removals_for(
-        (row.get("account_id"), row.get("chat_id"), row.get("chat_avatar_photo_id")) for row in payload["results"]
+    avatar_urls = await _chat_avatar_urls(
+        [
+            (row.get("account_id"), row["chat_id"], row["chat_type"], row["chat_ref"], row.get("chat_avatar_photo_id"))
+            for row in payload["results"]
+        ],
+        await _sender_source(user),
     )
     results = []
-    for row in payload["results"]:
+    for row, avatar_url in zip(payload["results"], avatar_urls, strict=True):
         results.append(
             {
                 "id": row["id"],
@@ -2548,13 +2668,7 @@ async def search_messages(
                     "type": row["chat_type"],
                     "is_forum": row["chat_is_forum"],
                     "account_deleted_at": row.get("chat_account_deleted_at"),
-                    "avatar_url": _chat_avatar_url(
-                        row["chat_id"],
-                        row["chat_type"],
-                        row["chat_ref"],
-                        row.get("chat_avatar_photo_id"),
-                        seen_removed=(row.get("account_id"), row["chat_id"]) in removed,
-                    ),
+                    "avatar_url": avatar_url,
                 },
             }
         )
@@ -3462,7 +3576,20 @@ async def _mask_unentitled_sender_accounts(rows: list, user: UserContext) -> Non
             row["sender_account_id"] = None
 
 
-def _attach_message_payload_urls(messages: list, chat: ChatContext) -> None:
+async def _sender_photos(messages: list, chat: ChatContext, senders: SenderSource) -> Callable[[int, str], str | None]:
+    """``(sender_id, kind) -> photo file`` for one page of ``chat``'s messages."""
+    if senders is SenderSource.ARCHIVE:
+        return _get_cached_avatar_path
+    wanted = set()
+    for message in messages:
+        sender_id = message.get("sender_id") if isinstance(message, dict) else None
+        if kind := _sender_avatar_kind(sender_id, chat):
+            wanted.add((chat.account_id, sender_id, kind))
+    paths = await _recorded_avatar_paths(wanted)
+    return lambda sender_id, _kind: paths.get((chat.account_id, sender_id))
+
+
+def _attach_message_payload_urls(messages: list, chat: ChatContext, photo_of: Callable[[int, str], str | None]) -> None:
     """Give message payloads their ref-addressed URLs; no chat id survives in any URL.
 
     - ``media.id`` is rewritten from the storage key to the chat-free URL key
@@ -3473,7 +3600,8 @@ def _attach_message_payload_urls(messages: list, chat: ChatContext) -> None:
       the sender of its own message takes its chat avatar. A member avatar
       exists only when a prior backup happened to download it (proactive
       download stays deferred — flood-sensitive); the initials circle is the
-      always-available render, a served file is a bonus.
+      always-available render, a served file is a bonus. ``photo_of`` finds the
+      file (``_sender_photos``).
     """
     for message in messages:
         if not isinstance(message, dict):
@@ -3483,9 +3611,7 @@ def _attach_message_payload_urls(messages: list, chat: ChatContext) -> None:
         sender_id = message.get("sender_id")
         kind = _sender_avatar_kind(sender_id, chat)
         message["sender_avatar_url"] = (
-            f"/media/avatar/{chat.ref}/{message.get('id')}"
-            if kind and _get_cached_avatar_path(sender_id, kind)
-            else None
+            f"/media/avatar/{chat.ref}/{message.get('id')}" if kind and photo_of(sender_id, kind) else None
         )
         media = message.get("media")
         if not isinstance(media, dict):
@@ -3639,6 +3765,7 @@ async def get_chats(
         # text and a media kind only, never a file or a transcript, so a
         # no-download login and a share link see it as they see the chat.
         scope = _chat_scope(user)
+        senders = await _sender_source(user)
         chats = await db.get_all_chats(
             limit=limit,
             offset=offset,
@@ -3648,6 +3775,7 @@ async def get_chats(
             scope=scope,
             fold_shared=True,
             with_preview=True,
+            senders=senders,
         )
         total = await db.get_chat_count(
             search=search, archived=archived, folder_id=folder_id, scope=scope, fold_shared=True
@@ -3655,17 +3783,15 @@ async def get_chats(
 
         # Ref-addressed avatar URLs; the avatar bytes route re-resolves at serve
         # time, this only decides whether the viewer renders an <img> at all.
-        removed = await _avatar_removals_for(
-            (chat.get("account_id"), chat.get("id"), chat.get("avatar_photo_id")) for chat in chats
+        avatar_urls = await _chat_avatar_urls(
+            [
+                (chat.get("account_id"), chat.get("id"), chat.get("type"), chat.get("ref"), chat.get("avatar_photo_id"))
+                for chat in chats
+            ],
+            senders,
         )
-        for chat in chats:
-            chat["avatar_url"] = _chat_avatar_url(
-                chat.get("id"),
-                chat.get("type"),
-                chat.get("ref"),
-                chat.get("avatar_photo_id"),
-                seen_removed=(chat.get("account_id"), chat.get("id")) in removed,
-            )
+        for chat, avatar_url in zip(chats, avatar_urls, strict=True):
+            chat["avatar_url"] = avatar_url
 
         return {
             "chats": chats,
@@ -3708,13 +3834,9 @@ async def get_chat(chat: ChatContext = Depends(require_chat), user: UserContext 
         raise HTTPException(status_code=500, detail="Internal server error")
     if not row:
         raise HTTPException(status_code=404, detail="Chat not found")
-    removed = await _avatar_removals_for([(row.get("account_id"), row["id"], row.get("avatar_photo_id"))])
-    row["avatar_url"] = _chat_avatar_url(
-        row["id"],
-        row.get("type"),
-        row["ref"],
-        row.get("avatar_photo_id"),
-        seen_removed=(row.get("account_id"), row["id"]) in removed,
+    (row["avatar_url"],) = await _chat_avatar_urls(
+        [(row.get("account_id"), row["id"], row.get("type"), row["ref"], row.get("avatar_photo_id"))],
+        await _sender_source(user),
     )
     row["accounts"] = accounts
     return row
@@ -3799,6 +3921,7 @@ async def get_messages(
             raise HTTPException(status_code=400, detail="Invalid before_date format. Use ISO 8601.")
 
     try:
+        senders = await _sender_source(user)
         messages = await db.get_messages_paginated(
             chat_id=chat.chat_id,
             limit=limit,
@@ -3815,6 +3938,7 @@ async def get_messages(
             hide_pending_media=hide_pending_media,
             hide_service=hide_service,
             pending_media_max_attempts=config.max_media_download_attempts,
+            senders=senders,
         )
         if hide_pending_media and await db.chat_has_actionable_pending_media(
             chat.chat_id, account_id=chat.account_id, max_attempts=config.max_media_download_attempts
@@ -3824,7 +3948,7 @@ async def get_messages(
         # unexpected shape can never turn a read into a 500.
         if isinstance(messages, list):
             await _attach_transcripts(messages, chat)
-            _attach_message_payload_urls(messages, chat)
+            _attach_message_payload_urls(messages, chat, await _sender_photos(messages, chat, senders))
             await _mask_unentitled_sender_accounts(messages, user)
         if user.no_download:
             _strip_original_media_paths(messages)
@@ -4473,11 +4597,12 @@ async def ask_chat_media_transcript(
 async def get_pinned_messages(chat: ChatContext = Depends(require_chat), user: UserContext = Depends(require_auth)):
     """Get all pinned messages for a chat, ordered by date descending (newest first)."""
     try:
-        pinned_messages = await db.get_pinned_messages(chat.chat_id, account_id=chat.account_id)
+        senders = await _sender_source(user)
+        pinned_messages = await db.get_pinned_messages(chat.chat_id, account_id=chat.account_id, senders=senders)
         # Same renderer as the message list, so the same ref-addressed URLs.
         if isinstance(pinned_messages, list):
             await _attach_transcripts(pinned_messages, chat)
-            _attach_message_payload_urls(pinned_messages, chat)
+            _attach_message_payload_urls(pinned_messages, chat, await _sender_photos(pinned_messages, chat, senders))
             await _mask_unentitled_sender_accounts(pinned_messages, user)
         if user.no_download:
             _strip_original_media_paths(pinned_messages)
@@ -4538,6 +4663,7 @@ async def get_chat_media(
             before_key=before_key,
             after_key=after_key,
             account_id=chat.account_id,
+            senders=await _sender_source(user),
         )
         # Before the id below becomes the chat-free key: the lookup needs the storage id.
         # A no-download login does not read what the audio says either.
@@ -5168,15 +5294,16 @@ async def get_message_by_date(
         raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
 
     try:
+        senders = await _sender_source(user)
         message = await db.find_message_by_date_with_joins(
-            chat.chat_id, target_date, topic_id, account_id=chat.account_id
+            chat.chat_id, target_date, topic_id, account_id=chat.account_id, senders=senders
         )
 
         if not message:
             raise HTTPException(status_code=404, detail="No messages found for this date")
 
         await _attach_transcripts([message], chat)
-        _attach_message_payload_urls([message], chat)
+        _attach_message_payload_urls([message], chat, await _sender_photos([message], chat, senders))
         await _mask_unentitled_sender_accounts([message], user)
         if user.no_download:
             _strip_original_media_paths([message])
@@ -5307,13 +5434,16 @@ async def export_chat(
         _chat_name, safe_name = chat_export.export_names(chat_row)
         filename = chat_export.export_filename(safe_name, "json")
 
+        senders = await _sender_source(user)
         if html_options is not None:
-            return _html_export_response(chat, chat_row, safe_name, html_options, window)
+            return _html_export_response(chat, chat_row, safe_name, html_options, window, senders)
 
         # RFC 5987 encoding for non-ASCII filenames
         encoded_filename = quote(filename)
         return StreamingResponse(
-            chat_export.iter_export_json(db, chat_row, window, chat_id=chat.chat_id, account_id=chat.account_id),
+            chat_export.iter_export_json(
+                db, chat_row, window, chat_id=chat.chat_id, account_id=chat.account_id, senders=senders
+            ),
             media_type="application/json; charset=utf-8",
             headers={
                 "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}",
@@ -5347,7 +5477,7 @@ async def _export_poster(media: dict, _source: Path, may_generate: bool) -> Path
     return await chat_export.media_poster(media, _media_root, _thumb_cache_dir, may_generate)
 
 
-def _html_export_response(chat, chat_row, safe_name, options, window) -> StreamingResponse:
+def _html_export_response(chat, chat_row, safe_name, options, window, senders) -> StreamingResponse:
     """The HTML export: a streamed ZIP, always an attachment, never an HTML document on this origin."""
     tz = chat_export.export_timezone(config.viewer_timezone)
     pieces = chat_export.iter_export_html(
@@ -5357,6 +5487,7 @@ def _html_export_response(chat, chat_row, safe_name, options, window) -> Streami
         window,
         chat_id=chat.chat_id,
         account_id=chat.account_id,
+        senders=senders,
         resolve_media=_export_media_source,
         poster=_export_poster if _media_root else None,
         tz=tz,

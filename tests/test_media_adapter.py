@@ -14,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Base, Chat, Media, Message, User
 
@@ -149,49 +149,49 @@ class TestGetMediaPaginated:
     """Tests for get_media_paginated with real SQLite."""
 
     async def test_returns_all_downloaded_media(self, adapter):
-        result = await adapter.get_media_paginated(-1001)
+        result = await adapter.get_media_paginated(-1001, senders=SenderSource.ARCHIVE)
         assert len(result["items"]) == 5
         assert result["has_more"] is False
 
     async def test_excludes_undownloaded_media(self, adapter):
-        result = await adapter.get_media_paginated(-1001)
+        result = await adapter.get_media_paginated(-1001, senders=SenderSource.ARCHIVE)
         ids = [item["id"] for item in result["items"]]
         assert "photo_hidden" not in ids
 
     async def test_filters_by_media_type(self, adapter):
-        result = await adapter.get_media_paginated(-1001, media_types=["photo"])
+        result = await adapter.get_media_paginated(-1001, media_types=["photo"], senders=SenderSource.ARCHIVE)
         assert len(result["items"]) == 3
         for item in result["items"]:
             assert item["type"] == "photo"
 
     async def test_filters_multiple_types(self, adapter):
-        result = await adapter.get_media_paginated(-1001, media_types=["photo", "video"])
+        result = await adapter.get_media_paginated(-1001, media_types=["photo", "video"], senders=SenderSource.ARCHIVE)
         assert len(result["items"]) == 4
         types = {item["type"] for item in result["items"]}
         assert types == {"photo", "video"}
 
     async def test_orders_by_date_desc(self, adapter):
-        result = await adapter.get_media_paginated(-1001)
+        result = await adapter.get_media_paginated(-1001, senders=SenderSource.ARCHIVE)
         dates = [item["message_date"] for item in result["items"]]
         assert dates == sorted(dates, reverse=True)
 
     async def test_resolves_sender_name_from_user(self, adapter):
-        result = await adapter.get_media_paginated(-1001, media_types=["photo"])
+        result = await adapter.get_media_paginated(-1001, media_types=["photo"], senders=SenderSource.ARCHIVE)
         # All photos belong to message_id 1 or 2, sender_id=100 (Alice Smith)
         for item in result["items"]:
             assert item["sender_name"] == "Alice Smith"
 
     async def test_sender_name_without_last_name(self, adapter):
-        result = await adapter.get_media_paginated(-1001, media_types=["video"])
+        result = await adapter.get_media_paginated(-1001, media_types=["video"], senders=SenderSource.ARCHIVE)
         assert result["items"][0]["sender_name"] == "Bob"
 
     async def test_sender_name_null_for_no_user(self, adapter):
-        result = await adapter.get_media_paginated(-1001, media_types=["document"])
+        result = await adapter.get_media_paginated(-1001, media_types=["document"], senders=SenderSource.ARCHIVE)
         assert result["items"][0]["sender_name"] is None
 
     async def test_items_carry_the_caption_and_the_deleted_flag(self, adapter):
         """The lightbox shows a gallery photo's caption and "deleted" tag, as it does in the chat."""
-        result = await adapter.get_media_paginated(-1001, media_types=["video"])
+        result = await adapter.get_media_paginated(-1001, media_types=["video"], senders=SenderSource.ARCHIVE)
         assert result["items"][0]["text"] == "video msg"
         assert result["items"][0]["is_deleted"] is False
         assert result["items"][0]["deleted_at"] is None
@@ -204,7 +204,7 @@ class TestGetMediaPaginated:
             )
             await session.commit()
 
-        result = await adapter.get_media_paginated(-1001, media_types=["video"])
+        result = await adapter.get_media_paginated(-1001, media_types=["video"], senders=SenderSource.ARCHIVE)
         assert result["items"][0]["is_deleted"] is True
         # The deletion's date, as the chat's "Deleted in Telegram on <date>" reads it.
         assert result["items"][0]["deleted_at"] == "2026-01-05T10:00:00"
@@ -212,18 +212,18 @@ class TestGetMediaPaginated:
         assert result["items"][0]["text"] == "video msg"
 
     async def test_limit_works(self, adapter):
-        result = await adapter.get_media_paginated(-1001, limit=2)
+        result = await adapter.get_media_paginated(-1001, limit=2, senders=SenderSource.ARCHIVE)
         assert len(result["items"]) == 2
         assert result["has_more"] is True
 
     async def test_cursor_pagination_no_duplicates(self, adapter):
         """Fetching page 1 then page 2 returns all items with no overlap."""
-        page1 = await adapter.get_media_paginated(-1001, limit=3)
+        page1 = await adapter.get_media_paginated(-1001, limit=3, senders=SenderSource.ARCHIVE)
         assert len(page1["items"]) == 3
         assert page1["has_more"] is True
 
         last_id = page1["items"][-1]["id"]
-        page2 = await adapter.get_media_paginated(-1001, limit=3, before_id=last_id)
+        page2 = await adapter.get_media_paginated(-1001, limit=3, before_id=last_id, senders=SenderSource.ARCHIVE)
 
         all_ids = [item["id"] for item in page1["items"]] + [item["id"] for item in page2["items"]]
         assert len(all_ids) == len(set(all_ids)), "Duplicate items across pages"
@@ -232,25 +232,29 @@ class TestGetMediaPaginated:
     async def test_cursor_with_album_messages(self, adapter):
         """Album messages (multiple media per message_id) paginate correctly."""
         # Get page with limit=1 starting from newest
-        page1 = await adapter.get_media_paginated(-1001, limit=1)
-        page2 = await adapter.get_media_paginated(-1001, limit=1, before_id=page1["items"][0]["id"])
-        page3 = await adapter.get_media_paginated(-1001, limit=1, before_id=page2["items"][0]["id"])
+        page1 = await adapter.get_media_paginated(-1001, limit=1, senders=SenderSource.ARCHIVE)
+        page2 = await adapter.get_media_paginated(
+            -1001, limit=1, before_id=page1["items"][0]["id"], senders=SenderSource.ARCHIVE
+        )
+        page3 = await adapter.get_media_paginated(
+            -1001, limit=1, before_id=page2["items"][0]["id"], senders=SenderSource.ARCHIVE
+        )
 
         ids = [page1["items"][0]["id"], page2["items"][0]["id"], page3["items"][0]["id"]]
         assert len(ids) == len(set(ids)), "Duplicate items when paginating through album"
 
     async def test_cursor_not_found_returns_empty(self, adapter):
-        result = await adapter.get_media_paginated(-1001, before_id="nonexistent_id")
+        result = await adapter.get_media_paginated(-1001, before_id="nonexistent_id", senders=SenderSource.ARCHIVE)
         assert result["items"] == []
         assert result["has_more"] is False
 
     async def test_empty_chat_returns_empty(self, adapter):
-        result = await adapter.get_media_paginated(-9999)
+        result = await adapter.get_media_paginated(-9999, senders=SenderSource.ARCHIVE)
         assert result["items"] == []
         assert result["has_more"] is False
 
     async def test_item_fields_complete(self, adapter):
-        result = await adapter.get_media_paginated(-1001, media_types=["video"])
+        result = await adapter.get_media_paginated(-1001, media_types=["video"], senders=SenderSource.ARCHIVE)
         item = result["items"][0]
         assert item["id"] == "video_3"
         assert item["message_id"] == 3
@@ -324,7 +328,9 @@ async def _walk_all(adapter: DatabaseAdapter, chat_id: int, limit: int) -> list[
     collected: list[dict] = []
     before_id = None
     for _ in range(1000):  # guard: a broken cursor must fail the test, not hang it
-        page = await adapter.get_media_paginated(chat_id, limit=limit, before_id=before_id)
+        page = await adapter.get_media_paginated(
+            chat_id, limit=limit, before_id=before_id, senders=SenderSource.ARCHIVE
+        )
         collected.extend(page["items"])
         if not page["has_more"]:
             return collected

@@ -22,7 +22,7 @@ from datetime import datetime
 import pytest
 from sqlalchemy import event, inspect, select
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Base, Chat, Media, Message, User, ViewerAuditLog
 from telegram_archive.telegram_import import TelegramImporter
@@ -510,7 +510,7 @@ async def test_message_page_reads_the_media_table_once(sqlite_adapter):
     await _seed_media_chat(sqlite_adapter, messages=6)
 
     with _SQLRecorder(sqlite_adapter) as recorder:
-        messages = await sqlite_adapter.get_messages_paginated(CHAT_ID, limit=5)
+        messages = await sqlite_adapter.get_messages_paginated(CHAT_ID, limit=5, senders=SenderSource.ARCHIVE)
 
     assert messages, "the page must still carry its messages"
     assert any(message.get("media") for message in messages), "media must still be attached"
@@ -538,7 +538,7 @@ async def test_media_page_sorts_page_keys_not_whole_rows(sqlite_adapter):
     await _seed_media_chat(sqlite_adapter, messages=12)
 
     with _SQLRecorder(sqlite_adapter) as recorder:
-        await sqlite_adapter.get_media_paginated(CHAT_ID, limit=5)
+        await sqlite_adapter.get_media_paginated(CHAT_ID, limit=5, senders=SenderSource.ARCHIVE)
 
     reads = recorder.matching("FROM media", "ORDER BY")
     assert len(reads) == 1
@@ -565,7 +565,9 @@ async def test_media_page_cursor_walk_still_yields_every_row_once(sqlite_adapter
     # 24 rows at 5 per page is 5 round trips; the bound turns a cursor that
     # stops advancing into a failure rather than a hung test run.
     for _ in range(10):
-        page = await sqlite_adapter.get_media_paginated(CHAT_ID, limit=5, before_id=cursor)
+        page = await sqlite_adapter.get_media_paginated(
+            CHAT_ID, limit=5, before_id=cursor, senders=SenderSource.ARCHIVE
+        )
         walked += [item["id"] for item in page["items"]]
         if not page["has_more"]:
             break
@@ -593,9 +595,13 @@ async def test_media_page_cursor_walk_still_yields_every_row_once(sqlite_adapter
 async def test_media_page_forward_and_backward_pages_agree(sqlite_adapter):
     await _seed_media_chat(sqlite_adapter, messages=8)
 
-    newest = await sqlite_adapter.get_media_paginated(CHAT_ID, limit=3)
-    older = await sqlite_adapter.get_media_paginated(CHAT_ID, limit=3, before_id=newest["items"][-1]["id"])
-    back = await sqlite_adapter.get_media_paginated(CHAT_ID, limit=3, after_id=older["items"][0]["id"])
+    newest = await sqlite_adapter.get_media_paginated(CHAT_ID, limit=3, senders=SenderSource.ARCHIVE)
+    older = await sqlite_adapter.get_media_paginated(
+        CHAT_ID, limit=3, before_id=newest["items"][-1]["id"], senders=SenderSource.ARCHIVE
+    )
+    back = await sqlite_adapter.get_media_paginated(
+        CHAT_ID, limit=3, after_id=older["items"][0]["id"], senders=SenderSource.ARCHIVE
+    )
 
     # Walking forward out of the older page lands back on the newest page,
     # oldest-first, so the two directions describe the same ordering.

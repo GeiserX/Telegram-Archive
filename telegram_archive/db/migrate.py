@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .base import DatabaseManager
+from .cleaning import storable_rows
 from .models import (
     Account,
     AppSettings,
@@ -250,9 +251,16 @@ async def _migrate_table(source: DatabaseManager, target: DatabaseManager, model
 
             # Write batch to target
             async with target.get_session() as tgt_session:
-                for record in records:
+                rows = [{c.key: getattr(record, c.key) for c in model.__table__.c} for record in records]
+                # SQLite holds values that PostgreSQL refuses
+                rows = await tgt_session.run_sync(
+                    lambda session, rows=rows: storable_rows(session.connection(), model.__table__, rows)
+                )
+                for record, row in zip(records, rows, strict=True):
                     # Detach from source session and merge into target
                     src_session.expunge(record)
+                    for key, value in row.items():
+                        setattr(record, key, value)
                     await tgt_session.merge(record)
                 await tgt_session.commit()
 

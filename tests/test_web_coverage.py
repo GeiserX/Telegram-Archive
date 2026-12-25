@@ -1073,7 +1073,7 @@ class TestExportEndpoint(_WebTestBase):
             }
         )
 
-        async def fake_export(chat_id, account_id=None, from_date=None, to_date=None, changed_since=None):
+        async def fake_export(chat_id, account_id=None, from_date=None, to_date=None, changed_since=None, *, senders):
             yield {"id": 1, "text": "hello", "date": "2025-01-01"}
             yield {"id": 2, "text": "world", "date": "2025-01-02"}
 
@@ -2255,7 +2255,7 @@ class TestSendNotificationEdgeCases(unittest.IsolatedAsyncioTestCase):
         with patch(
             "telegram_archive.web.push.webpush", side_effect=WebPushException("Not Found", response=mock_response)
         ):
-            result = await mgr.send_notification("Test", "404")
+            result = await mgr.send_notification("Test", "404", account_body="account body")
 
         self.assertEqual(result, 0)
         mgr.unsubscribe.assert_awaited_once()
@@ -2276,7 +2276,7 @@ class TestSendNotificationEdgeCases(unittest.IsolatedAsyncioTestCase):
         with patch(
             "telegram_archive.web.push.webpush", side_effect=WebPushException("Server Error", response=mock_response)
         ):
-            result = await mgr.send_notification("Test", "500")
+            result = await mgr.send_notification("Test", "500", account_body="account body")
 
         self.assertEqual(result, 0)
 
@@ -2289,7 +2289,7 @@ class TestSendNotificationEdgeCases(unittest.IsolatedAsyncioTestCase):
         mgr.get_subscriptions = AsyncMock(return_value=subs)
 
         with patch("telegram_archive.web.push.webpush", side_effect=RuntimeError("network error")):
-            result = await mgr.send_notification("Test", "Error")
+            result = await mgr.send_notification("Test", "Error", account_body="account body")
 
         self.assertEqual(result, 0)
 

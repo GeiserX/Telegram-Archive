@@ -20,6 +20,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from test_transcription_bubble import _html, _run_node, _script  # noqa: E402
 
+from telegram_archive.db.adapter import SenderSource
+
 BASE = datetime(2026, 1, 1, 12, 0, 0)
 UNRESTRICTED = ChatScope.build()
 CHAT = -420600001
@@ -84,7 +86,9 @@ async def _global(adapter, query: str, *, scope=UNRESTRICTED, **kwargs):
 
 
 async def _chat_search(adapter, query: str, **kwargs):
-    return await adapter.get_messages_paginated(chat_id=CHAT, search=query, limit=50, account_id=1, **kwargs)
+    return await adapter.get_messages_paginated(
+        chat_id=CHAT, search=query, limit=50, account_id=1, **kwargs, senders=SenderSource.ARCHIVE
+    )
 
 
 def _hits(rows) -> list[tuple[int, str]]:
@@ -172,14 +176,22 @@ class TestChatSearch:
 
     async def test_pages_by_offset_and_by_cursor_stay_correct(self, real_adapter):
         await _seed_three(real_adapter)
-        first = await real_adapter.get_messages_paginated(chat_id=CHAT, search="harbour", limit=2, account_id=1)
+        first = await real_adapter.get_messages_paginated(
+            chat_id=CHAT, search="harbour", limit=2, account_id=1, senders=SenderSource.ARCHIVE
+        )
         assert _hits(first) == [(3, "message"), (2, "transcript")]
         rest = await real_adapter.get_messages_paginated(
-            chat_id=CHAT, search="harbour", limit=2, account_id=1, before_date=first[-1]["date"], before_id=2
+            chat_id=CHAT,
+            search="harbour",
+            limit=2,
+            account_id=1,
+            before_date=first[-1]["date"],
+            before_id=2,
+            senders=SenderSource.ARCHIVE,
         )
         assert _hits(rest) == [(1, "message")]
         by_offset = await real_adapter.get_messages_paginated(
-            chat_id=CHAT, search="harbour", limit=2, offset=2, account_id=1
+            chat_id=CHAT, search="harbour", limit=2, offset=2, account_id=1, senders=SenderSource.ARCHIVE
         )
         assert _hits(by_offset) == [(1, "message")]
 
@@ -199,7 +211,9 @@ class TestChatSearch:
 
     async def test_a_plain_page_carries_no_matched_in(self, real_adapter):
         await _seed_three(real_adapter)
-        page = await real_adapter.get_messages_paginated(chat_id=CHAT, limit=50, account_id=1)
+        page = await real_adapter.get_messages_paginated(
+            chat_id=CHAT, limit=50, account_id=1, senders=SenderSource.ARCHIVE
+        )
         assert [row["id"] for row in page] == [4, 3, 2, 1]
         assert not any("matched_in" in row for row in page)
 

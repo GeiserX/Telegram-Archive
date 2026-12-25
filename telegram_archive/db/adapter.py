@@ -7,6 +7,7 @@ This is a drop-in replacement for the old Database class.
 
 import asyncio
 import base64
+import enum
 import glob
 import hashlib
 import json
@@ -72,6 +73,15 @@ from ..message_utils import (
 )
 from ..transcription_contract import TRANSCRIBABLE_DOCUMENT_MIME_PREFIXES, TRANSCRIBABLE_TYPES
 from .base import DatabaseManager
+from .cleaning import (
+    SEARCHABLE_TEXT_LENGTH,
+    clean_json,
+    clean_json_text,
+    clean_values,
+    error_class,
+    is_data_error,
+    is_text_too_big,
+)
 from .fts import (
     PG_TRANSCRIPT_TSQUERY_FROM_SEARCH,
     PG_TSQUERY_FROM_SEARCH,
@@ -332,28 +342,6 @@ def _is_nonblank_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _strip_nul(value: str | None) -> str | None:
-    """Replace NUL bytes so PostgreSQL never rejects the row (None passes through).
-
-    PostgreSQL text columns reject \\x00 outright while SQLite stores it, and
-    every ``create_audit_log`` caller swallows the resulting exception — so a
-    NUL smuggled into a login field left NO audit row on PostgreSQL. Replacement
-    (not deletion) keeps a NUL-suffixed impersonation of an existing username
-    distinguishable from the genuine one in the audit trail. Other C0 control
-    characters are accepted by both backends and pass through untouched.
-    """
-    if value is None:
-        return None
-    return value.replace("\x00", "�")
-
-
-def _clamp(value: str | None, max_length: int) -> str | None:
-    """Truncate a value to its column width, NUL-scrubbed (None passes through)."""
-    if value is None:
-        return None
-    return _strip_nul(value)[:max_length]
-
-
 def _has_raw_payload(value: Any) -> bool:
     """True when a serialised raw_data blob carries anything worth keeping.
 
@@ -393,6 +381,67 @@ def parse_entitlement_column(raw: str | None, element_type: type) -> set | None:
             return set()
         values.add(element)
     return values
+
+
+class SenderSource(enum.Enum):
+    """Where a read takes the details of a message's sender from.
+
+    ``ARCHIVE`` is the archive-wide ``users`` row, which holds the latest
+    details any account stored. ``ACCOUNT`` is what the message's own account
+    stored: the name kept on the message, then that account's private chat with
+    the sender, and only the photos that account recorded.
+
+    Every read that shows a sender takes one as a required argument, and only
+    the exact ``ARCHIVE`` member reads ``users``.
+    """
+
+    ARCHIVE = "archive"
+    ACCOUNT = "account"
+
+
+async def archive_has_one_account(db: Any) -> bool:
+    """Whether the archive holds exactly one account; False when that cannot be read."""
+    try:
+        return len(await db.get_account_ids()) == 1
+    except Exception as e:
+        logger.warning(f"Account count not readable ({type(e).__name__}); using per-account names")
+        return False
+
+
+async def sender_source_for(db: Any, accounts: Collection[int] | None, refs: Collection[str] | None) -> SenderSource:
+    """The sender source of one grant: the ONE place this is decided.
+
+    ``accounts`` and ``refs`` are the parsed ``allowed_accounts`` and
+    ``allowed_chat_refs`` (``parse_entitlement_column``), None for no
+    restriction. A reader without a restriction, and an archive with a single
+    account, read ``ARCHIVE``. Everything else reads ``ACCOUNT``, also when the
+    number of accounts cannot be read. ``DISPLAY_CHAT_IDS`` is not part of a
+    grant, so it has no say here.
+    """
+    if accounts is None and refs is None:
+        return SenderSource.ARCHIVE
+    return SenderSource.ARCHIVE if await archive_has_one_account(db) else SenderSource.ACCOUNT
+
+
+# The private chat the message's own account holds with the sender. Its id is
+# the sender's user id; groups and channels have negative ids.
+_SenderChat = aliased(Chat, name="sender_chat")
+
+
+def _sender_details(senders: SenderSource) -> tuple[Any, Any]:
+    """``(entity, join condition)`` that give ``Message``'s sender columns for ``senders``.
+
+    Both entities carry ``first_name``, ``last_name``, ``username`` and
+    ``account_deleted_at``, and both conditions name a whole primary key, so
+    the join never multiplies rows.
+    """
+    if senders is SenderSource.ARCHIVE:
+        return User, Message.sender_id == User.id
+    return _SenderChat, and_(
+        _SenderChat.account_id == Message.account_id,
+        _SenderChat.id == Message.sender_id,
+        _SenderChat.id > 0,
+    )
 
 
 # The cached statistics blob's per-chat map, keyed by account AND chat since
@@ -739,7 +788,7 @@ def _preview_text(text: str | None) -> str | None:
     return folded
 
 
-def _chat_preview(row: Any, chat_type: str | None) -> dict[str, Any]:
+def _chat_preview(row: Any, chat_type: str | None, senders: SenderSource) -> dict[str, Any]:
     """One chat-list preview from a row of ``_attach_chat_previews``' query."""
     raw = _raw_data_dict(row.raw_data) or {}
     text = _preview_text(row.text)
@@ -772,7 +821,15 @@ def _chat_preview(row: Any, chat_type: str | None) -> dict[str, Any]:
             sender = "You"
         elif chat_type != PRIVATE_CHAT_TYPE:
             first_name = row.first_name.strip() if isinstance(row.first_name, str) else ""
-            sender = first_name or resolve_sender_display_name(row.sender_name, None, row.last_name, row.username)
+            stored_name = None
+            if senders is not SenderSource.ARCHIVE:
+                # The name the account stored on the message comes first.
+                stored_name = resolve_sender_display_name(row.sender_name, None, None, None)
+            sender = (
+                stored_name
+                or first_name
+                or resolve_sender_display_name(row.sender_name, None, row.last_name, row.username)
+            )
     return {
         "message_id": row.id,
         "date": row.date,
@@ -1128,6 +1185,21 @@ def retry_on_locked(
     return decorator
 
 
+def shorten_refused_text(func):
+    """Run an edit again with less text when PostgreSQL's search column refuses it (``_write_message``)."""
+
+    @wraps(func)
+    async def wrapper(self, chat_id, message_id, new_text, edit_date, **kwargs):
+        try:
+            return await func(self, chat_id, message_id, new_text, edit_date, **kwargs)
+        except Exception as e:
+            if not is_text_too_big(e):
+                raise
+        return await func(self, chat_id, message_id, new_text[:SEARCHABLE_TEXT_LENGTH], edit_date, **kwargs)
+
+    return wrapper
+
+
 def _is_statement_timeout(exc: BaseException) -> bool:
     """PostgreSQL's statement_timeout firing (SQLSTATE 57014), as SQLAlchemy wraps it."""
     orig = getattr(exc, "orig", None)
@@ -1177,6 +1249,20 @@ class DatabaseAdapter:
         # The What changed cursor key, read (or made) once; see changes_cursor_key.
         self._changes_cursor_key: bytes | None = None
 
+    def _clean(self, model: type, values: dict[str, Any]) -> dict[str, Any]:
+        """``values`` as this database can store them (``clean_values``)."""
+        return clean_values(model, values, postgresql=not self._is_sqlite)
+
+    def _clean_json(self, value: Any) -> Any:
+        """A JSON column's value, serialized or not, as this database can store it.
+
+        Also for a stored value that a read is compared with: rows from before
+        the cleaning can hold an escaped U+0000, and that is no change.
+        """
+        if self._is_sqlite or not value:
+            return value
+        return clean_json_text(value) if isinstance(value, str) else clean_json(value)
+
     def _serialize_raw_data(self, raw_data: Any) -> str:
         """
         Safely serialize raw_data to JSON.
@@ -1215,7 +1301,7 @@ class DatabaseAdapter:
     def _message_values(self, message_data: dict[str, Any], account_id: int) -> dict[str, Any]:
         sender_name = message_data.get("sender_name")
         sender_name = sender_name.strip() if _is_nonblank_text(sender_name) else None
-        return {
+        values = {
             # Always explicit, never the column's server default: an INSERT
             # missing a server-defaulted PK column makes SQLAlchemy append
             # RETURNING for it, and on the ON CONFLICT DO NOTHING path that
@@ -1240,6 +1326,7 @@ class DatabaseAdapter:
             "is_deleted": message_data.get("is_deleted", 0),
             "deleted_at": _strip_tz(message_data.get("deleted_at")),
         }
+        return self._clean(Message, values)
 
     def _insert_message_stmt(self, values: dict[str, Any]):
         if self._is_sqlite:
@@ -1318,6 +1405,8 @@ class DatabaseAdapter:
             "source": source,
             "rich_message": json.dumps(rich_message) if rich_message else None,
         }
+        # After the hash: it identifies versions stored before the cleaning too.
+        values = self._clean(MessageVersion, values)
         try:
             async with session.begin_nested():
                 result = await session.execute(self._insert_message_version_stmt(values))
@@ -1331,8 +1420,7 @@ class DatabaseAdapter:
             return False
         return bool(result.rowcount)
 
-    @staticmethod
-    async def _formatting_collision_hash(session, values: dict[str, Any], entities: list | None) -> str | None:
+    async def _formatting_collision_hash(self, session, values: dict[str, Any], entities: list | None) -> str | None:
         """The hash to keep a version under when its frozen hash holds other formatting, else None.
 
         None when the stored row is this very version (same entities), and
@@ -1351,7 +1439,7 @@ class DatabaseAdapter:
         ).first()
         if stored is None or stored.source is None:
             return None
-        if (_json_or_none(stored.entities) or None) == (entities or None):
+        if self._clean_json(_json_or_none(stored.entities) or None) == self._clean_json(entities or None):
             return None
         return _formatted_message_version_hash(
             values["chat_id"], values["message_id"], values["text"], values["date"], entities
@@ -1485,7 +1573,7 @@ class DatabaseAdapter:
                 continue
             payload = _raw_data_dict(row.payload)
             if payload is not None:
-                newest[row.kind] = payload
+                newest[row.kind] = self._clean_json(payload)
         return newest
 
     async def _insert_snapshot_rows(
@@ -1539,19 +1627,20 @@ class DatabaseAdapter:
         """
         if not observed:
             return []
+        observed = self._clean_json(observed)
         async with self.db_manager.async_session_factory() as session:
             snapshot = await self._load_message_snapshot(session, account_id, chat_id, message_id)
             if snapshot is None:
                 return None
             newest = await self._newest_snapshot_states(session, account_id, chat_id, message_id)
-            rows, fills = _snapshot_plan(snapshot.raw_data, newest, observed)
+            rows, fills = _snapshot_plan(self._clean_json(snapshot.raw_data), newest, observed)
             if not rows and not fills:
                 return []
             existing = await self._load_message_for_update(session, account_id, chat_id, message_id)
             if existing is None:
                 return None
             newest = await self._newest_snapshot_states(session, account_id, chat_id, message_id)
-            rows, fills = _snapshot_plan(existing.raw_data, newest, observed)
+            rows, fills = _snapshot_plan(self._clean_json(existing.raw_data), newest, observed)
             await self._insert_snapshot_rows(session, account_id, chat_id, message_id, rows, source=source)
             if fills:
                 await session.execute(
@@ -1675,7 +1764,7 @@ class DatabaseAdapter:
         if _raw_data_dict(values.get("raw_data")) is None:
             return False
         entities, rich_message = _formatting_state(values.get("raw_data"))
-        return any(_known_formatting_changes(existing.raw_data, entities, rich_message))
+        return any(_known_formatting_changes(self._clean_json(existing.raw_data), entities, rich_message))
 
     @staticmethod
     def _is_upsert_media_edit(existing: Message, message_data: dict[str, Any], values: dict[str, Any]) -> bool:
@@ -1822,7 +1911,7 @@ class DatabaseAdapter:
         snapshot_fills: dict[str, dict] = {}
         if observed:
             newest = await self._newest_snapshot_states(session, values["account_id"], values["chat_id"], values["id"])
-            snapshot_rows, snapshot_fills = _snapshot_plan(snapshot.raw_data, newest, observed)
+            snapshot_rows, snapshot_fills = _snapshot_plan(self._clean_json(snapshot.raw_data), newest, observed)
             if source not in _TELEGRAM_READ_SOURCES:
                 snapshot_rows = []
         if (
@@ -1842,7 +1931,7 @@ class DatabaseAdapter:
         if observed:
             # Decided again under the row lock: another writer may have added a state.
             newest = await self._newest_snapshot_states(session, existing.account_id, existing.chat_id, existing.id)
-            snapshot_rows, snapshot_fills = _snapshot_plan(existing.raw_data, newest, observed)
+            snapshot_rows, snapshot_fills = _snapshot_plan(self._clean_json(existing.raw_data), newest, observed)
             if source not in _TELEGRAM_READ_SOURCES:
                 snapshot_rows = []
         if self._older_read_text_to_keep(existing, message_data, values):
@@ -2224,7 +2313,21 @@ class DatabaseAdapter:
         the model's Python-side default mints one on the INSERT branch, and the
         DO UPDATE branch never touches the column, so a ref is stable for the
         life of the row.
+
+        A chat row whose details the database refuses is written with its id
+        and type alone: its messages point at it and must not wait for it.
         """
+        try:
+            return await self._write_chat(chat_data, account_id=account_id)
+        except Exception as e:
+            if not is_data_error(e):
+                raise
+            logger.warning("The database refused a chat's details (%s); its messages continue", error_class(e))
+        bare = {key: chat_data[key] for key in ("id", "type") if key in chat_data}
+        return await self._write_chat(bare, account_id=account_id)
+
+    async def _write_chat(self, chat_data: dict[str, Any], *, account_id: int) -> int:
+        """The upsert of ``upsert_chat``, in its own transaction."""
         async with self.db_manager.async_session_factory() as session:
             values = {
                 "account_id": account_id,
@@ -2243,6 +2346,7 @@ class DatabaseAdapter:
                 "account_deleted_at": None,
                 "updated_at": utcnow_naive(),
             }
+            values = self._clean(Chat, values)
 
             # Build update set from only the fields explicitly provided in chat_data.
             # This prevents partial upserts (e.g. from the listener) from resetting
@@ -2329,6 +2433,7 @@ class DatabaseAdapter:
         scope: ChatScope | None = None,
         fold_shared: bool = False,
         with_preview: bool = False,
+        senders: SenderSource | None = None,
     ) -> list[dict[str, Any]]:
         """Get chats with their last message date, with optional pagination and search.
 
@@ -2360,6 +2465,8 @@ class DatabaseAdapter:
                 list shows it (see ``_attach_chat_previews``). Only the viewer's
                 chat list asks for it.
         """
+        if with_preview and senders is None:
+            raise TypeError("get_all_chats(with_preview=True) needs senders")
         async with self.db_manager.async_session_factory() as session:
             # Last message date, as a CORRELATED scalar subquery — one
             # idx_messages_chat_date_desc seek per chat row returned.
@@ -2460,12 +2567,12 @@ class DatabaseAdapter:
                 }
                 chats.append(chat_dict)
             if with_preview:
-                await self._attach_chat_previews(session, chats)
+                await self._attach_chat_previews(session, chats, senders)
         if fold_shared:
             await self._attach_chat_accounts(chats, scope=scope)
         return chats
 
-    async def _attach_chat_previews(self, session, chats: list[dict[str, Any]]) -> None:
+    async def _attach_chat_previews(self, session, chats: list[dict[str, Any]], senders: SenderSource) -> None:
         """Give every row in ``chats`` its ``preview``, in place, in ONE query.
 
         The preview is the chat's newest message NOT deleted in Telegram, which
@@ -2480,7 +2587,7 @@ class DatabaseAdapter:
         rides the index, so the scan stops at the first row that is neither
         another account's copy nor deleted), one primary-key lookup, one
         ``idx_media_message`` probe for the media kind and primary-key probes of
-        ``users`` for the sender's names. A chat whose whole tail
+        the sender's names (``_sender_details``). A chat whose whole tail
         was deleted walks back through that tail; the archive keeps no index on
         ``is_deleted`` because every other read wants deleted rows too.
 
@@ -2496,7 +2603,8 @@ class DatabaseAdapter:
           stored (``photo``, ``voice``, ``geo``, ``contact`` ...) or ``message``
           when a message has neither text nor a media row (media capture off).
         * ``sender``: ``"You"`` for the account's own message in a private chat
-          or a group, the sender's first name for anyone else in a group, and
+          or a group, the sender's first name for anyone else in a group (the
+          name stored on the message first with ``SenderSource.ACCOUNT``), and
           None in a channel, in a private chat for the other person, and for a
           service row, whose sentence already names its actor.
         * ``action`` / ``action_title``: a service row's ``action_type`` and
@@ -2538,11 +2646,13 @@ class DatabaseAdapter:
             .scalar_subquery()
         )
 
+        sender, is_sender = _sender_details(senders)
+
         def sender_column(column):
             # A primary-key probe per row, never a join: PostgreSQL estimates the
             # page as one row and joined users by a sequential scan per preview,
             # which grows with every person the archive has ever seen.
-            return select(column).where(User.id == Message.sender_id).correlate(Message).scalar_subquery()
+            return select(column).where(is_sender).correlate(Message).scalar_subquery()
 
         stmt = (
             select(
@@ -2556,9 +2666,9 @@ class DatabaseAdapter:
                 Message.sender_name,
                 Message.is_outgoing,
                 Message.raw_data,
-                sender_column(User.first_name).label("first_name"),
-                sender_column(User.last_name).label("last_name"),
-                sender_column(User.username).label("username"),
+                sender_column(sender.first_name).label("first_name"),
+                sender_column(sender.last_name).label("last_name"),
+                sender_column(sender.username).label("username"),
                 media_type.label("media_type"),
             )
             .select_from(Chat)
@@ -2577,7 +2687,7 @@ class DatabaseAdapter:
         for chat in chats:
             row = previews.get((chat["account_id"], chat["id"]))
             if row is not None:
-                chat["preview"] = _chat_preview(row, chat.get("type"))
+                chat["preview"] = _chat_preview(row, chat.get("type"), senders)
 
     async def _attach_chat_accounts(self, chats: list[dict[str, Any]], *, scope: ChatScope | None) -> None:
         """Give every row in ``chats`` its ``accounts`` list, in place.
@@ -2740,6 +2850,7 @@ class DatabaseAdapter:
                     values[key] = user_data.get(key)
             if "is_bot" in user_data:
                 values["is_bot"] = 1 if user_data.get("is_bot") else 0
+            values = self._clean(User, values)
 
             insert_fn = sqlite_insert if self._is_sqlite else pg_insert
             update_set: dict[str, Any] = {}
@@ -2760,30 +2871,67 @@ class DatabaseAdapter:
 
         v6.0.0: media_type, media_id, media_path removed - use insert_media() separately.
         """
-        async with self.db_manager.async_session_factory() as session:
-            emoji_ids, created = await self._insert_or_update_message(session, message_data, account_id=account_id)
-            await self._note_custom_emoji(session, emoji_ids)
-            await session.commit()
-            return created
+        return await self._write_message(message_data, account_id=account_id)
 
-    @retry_on_locked()
-    async def insert_messages_batch(self, messages_data: list[dict[str, Any]], *, account_id: int) -> None:
-        """Insert multiple message records in a single transaction.
+    async def _write_message(self, message_data: dict[str, Any], *, account_id: int) -> bool:
+        """One message in its own transaction; a text too big for the search column is stored shortened."""
+        try:
+            return await self._write_messages([message_data], account_id=account_id)
+        except Exception as e:
+            if not is_text_too_big(e) or not message_data.get("text"):
+                raise
+        shortened = {**message_data, "text": message_data["text"][:SEARCHABLE_TEXT_LENGTH]}
+        created = await self._write_messages([shortened], account_id=account_id)
+        if created:
+            logger.warning(
+                "Message %s has too much text for the search index; its first %d characters are stored",
+                message_data["id"],
+                SEARCHABLE_TEXT_LENGTH,
+            )
+        return created
 
-        v6.0.0: media_type, media_id, media_path removed - use insert_media() separately.
-        """
-        if not messages_data:
-            return
-
+    async def _write_messages(self, messages_data: list[dict[str, Any]], *, account_id: int) -> bool:
+        """Write messages in one transaction; True when the archive did not hold the last one before."""
         async with self.db_manager.async_session_factory() as session:
             emoji_ids: set[int] = set()
+            created = False
             for m in messages_data:
-                ids, _ = await self._insert_or_update_message(session, m, account_id=account_id)
+                ids, created = await self._insert_or_update_message(session, m, account_id=account_id)
                 emoji_ids |= ids
             # Once for the whole batch, sorted: two writers that meet the same
             # new ids then take them in the same order and never deadlock.
             await self._note_custom_emoji(session, emoji_ids)
             await session.commit()
+            return created
+
+    @retry_on_locked()
+    async def insert_messages_batch(self, messages_data: list[dict[str, Any]], *, account_id: int) -> dict[int, str]:
+        """Insert multiple message records in a single transaction.
+
+        When the database refuses a value, the transaction is rolled back and
+        each message is written in its own. Returns the messages that could
+        not be stored even so, id to error class: normally empty. Every other
+        error is raised, as for a whole batch.
+
+        v6.0.0: media_type, media_id, media_path removed - use insert_media() separately.
+        """
+        refused: dict[int, str] = {}
+        if not messages_data:
+            return refused
+        try:
+            await self._write_messages(messages_data, account_id=account_id)
+            return refused
+        except Exception as e:
+            if not is_data_error(e):
+                raise
+        for m in messages_data:
+            try:
+                await self._write_message(m, account_id=account_id)
+            except Exception as e:
+                if not is_data_error(e):
+                    raise
+                refused[m["id"]] = error_class(e)
+        return refused
 
     async def get_messages_by_date_range(
         self,
@@ -3171,6 +3319,38 @@ class DatabaseAdapter:
             result = await session.execute(stmt)
             return [{"photo_id": row.photo_id, "seen_at": row.seen_at} for row in result]
 
+    async def get_recorded_avatar_photos(self, pairs: Iterable[tuple[int, int]]) -> dict[tuple[int, int], list[int]]:
+        """The photo ids each account recorded for a chat or user id, best first, keyed by ``(account_id, id)``.
+
+        The photo on the account's own chat row comes first, then the earlier
+        ones from its history, newest first. A pair whose photo the account saw
+        removed, or that it never recorded, is not in the result.
+        """
+        wanted = sorted({(int(account_id), int(chat_id)) for account_id, chat_id in pairs})
+        if not wanted:
+            return {}
+        async with self.db_manager.async_session_factory() as session:
+            photos: dict[tuple[int, int], list[int]] = {}
+            current = select(Chat.account_id, Chat.id, Chat.avatar_photo_id).where(
+                tuple_(Chat.account_id, Chat.id).in_(wanted), Chat.avatar_photo_id.is_not(None)
+            )
+            for row in await session.execute(current):
+                photos[(row.account_id, row.id)] = [row.avatar_photo_id]
+            history = (
+                select(AvatarHistory.account_id, AvatarHistory.chat_id, AvatarHistory.photo_id)
+                .where(tuple_(AvatarHistory.account_id, AvatarHistory.chat_id).in_(wanted))
+                .order_by(AvatarHistory.seen_at.desc(), AvatarHistory.id.desc())
+            )
+            removed: set[tuple[int, int]] = set()
+            for row in await session.execute(history):
+                key = (row.account_id, row.chat_id)
+                if row.photo_id is None:
+                    if key not in photos:
+                        removed.add(key)
+                elif key not in removed and row.photo_id not in photos.setdefault(key, []):
+                    photos[key].append(row.photo_id)
+            return photos
+
     async def get_avatar_removals(self, pairs: Iterable[tuple[int, int]]) -> set[tuple[int, int]]:
         """The ``(account_id, chat_id)`` pairs whose newest avatar sighting is a removal.
 
@@ -3455,6 +3635,15 @@ class DatabaseAdapter:
                 logger.warning(f"Message {message_id} found in {len(chat_ids)} chats, skipping ambiguous deletion")
             return None
 
+    async def get_forward_from_name(self, chat_id: int, message_id: int, *, account_id: int) -> str | None:
+        """The forward name ``account_id``'s copy of a message already stores, or None."""
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(Message.raw_data).where(
+                Message.account_id == account_id, Message.chat_id == chat_id, Message.id == message_id
+            )
+            name = (_raw_data_dict(await session.scalar(stmt)) or {}).get("forward_from_name")
+            return name if _is_nonblank_text(name) else None
+
     async def get_message_sender_id(
         self, chat_id: int, message_id: int, *, account_id: int | None = None
     ) -> int | None:
@@ -3474,6 +3663,7 @@ class DatabaseAdapter:
             return row[0] if row else None
 
     @retry_on_locked()
+    @shorten_refused_text
     async def update_message_text(
         self,
         chat_id: int,
@@ -3530,6 +3720,8 @@ class DatabaseAdapter:
         edit as usual.
         """
         edit_date = _strip_tz(edit_date)
+        new_text = self._clean(Message, {"text": new_text})["text"]
+        entities, rich_message = self._clean_json(entities), self._clean_json(rich_message)
         async with self.db_manager.async_session_factory() as session:
             message = await self._load_message_for_update(session, account_id, chat_id, message_id)
             if message is None:
@@ -3540,7 +3732,7 @@ class DatabaseAdapter:
 
             archived_entities, archived_rich_message = _formatting_state(message.raw_data)
             entities_changed, rich_changed = (
-                _known_formatting_changes(message.raw_data, entities, rich_message)
+                _known_formatting_changes(self._clean_json(message.raw_data), entities, rich_message)
                 if update_entities and not edit_hide
                 else (False, False)
             )
@@ -4844,6 +5036,7 @@ class DatabaseAdapter:
         replaced the media never lands in the new media's row. None means
         nothing was written to the message's current media.
         """
+        media_data = self._clean(Media, media_data)
         async with self.db_manager.async_session_factory() as session:
             media_id = media_data["id"]
             if media_data.get("telegram_file_id") is not None:
@@ -5195,6 +5388,7 @@ class DatabaseAdapter:
         before_key: tuple[int, str] | None = None,
         after_key: tuple[int, str] | None = None,
         account_id: int | None = None,
+        senders: SenderSource,
     ) -> dict[str, Any]:
         """
         Get paginated media records for a chat with cursor-based pagination.
@@ -5252,6 +5446,7 @@ class DatabaseAdapter:
         if before_id and after_id:
             raise ValueError("before_id and after_id are mutually exclusive")
 
+        sender, is_sender = _sender_details(senders)
         forward = bool(after_id or after_key)
         cursor_token = after_id if forward else before_id
         cursor_key = after_key if forward else before_key
@@ -5344,9 +5539,9 @@ class DatabaseAdapter:
                     Message.text,
                     Message.is_deleted,
                     Message.deleted_at,
-                    User.first_name,
-                    User.last_name,
-                    User.username,
+                    sender.first_name,
+                    sender.last_name,
+                    sender.username,
                 )
                 .join(
                     page_keys,
@@ -5360,7 +5555,7 @@ class DatabaseAdapter:
                         Media.chat_id == Message.chat_id,
                     ),
                 )
-                .outerjoin(User, Message.sender_id == User.id)
+                .outerjoin(sender, is_sender)
                 .order_by(*order_by)
             )
             result = await session.execute(stmt)
@@ -6034,6 +6229,7 @@ class DatabaseAdapter:
         """
         if not payload:
             return False
+        payload = self._clean_json(payload)
         async with self.db_manager.async_session_factory() as session:
             message = await self._load_message_for_update(session, account_id, chat_id, message_id)
             if message is None:
@@ -6949,7 +7145,7 @@ class DatabaseAdapter:
             # emoji are summed defensively; the extractor yields one entry per emoji).
             desired: dict[str, int] = {}
             for entry in observed:
-                emoji = entry.get("emoji")
+                emoji = self._clean(Reaction, {"emoji": entry.get("emoji")})["emoji"]
                 if not emoji:
                     continue
                 count = int(entry.get("count", 0) or 0)
@@ -6957,7 +7153,8 @@ class DatabaseAdapter:
                     # A zero/negative count is "absent", not a live reaction — leave it
                     # out of `desired` so the emoji is tombstoned/removed below.
                     continue
-                desired[emoji] = desired.get(emoji, 0) + count
+                # Two long emojis can be one after the cut: their counts are added.
+                desired[emoji] = self._clean(Reaction, {"count": desired.get(emoji, 0) + count})["count"]
 
             now = utcnow_naive()
             # Listener confirmations and timed backup receipts share one
@@ -7280,6 +7477,7 @@ class DatabaseAdapter:
         values = {key: value for key, value in values.items() if key in allowed}
         if not values:
             return
+        values = self._clean(CustomEmoji, values)
         async with self.db_manager.async_session_factory() as session:
             await session.execute(update(CustomEmoji).where(CustomEmoji.document_id == document_id).values(**values))
             await session.commit()
@@ -7843,7 +8041,14 @@ class DatabaseAdapter:
     # ========== Web Viewer Operations ==========
 
     async def _attach_reply_metadata(
-        self, session, chat_id: int, messages: list[dict[str, Any]], account_id: int | None = None
+        self,
+        session,
+        chat_id: int,
+        messages: list[dict[str, Any]],
+        account_id: int | None = None,
+        *,
+        row_accounts: Sequence[int],
+        senders: SenderSource,
     ) -> None:
         """Resolve the reply targets of a whole page in ONE query (#268).
 
@@ -7865,11 +8070,15 @@ class DatabaseAdapter:
         The media kind rides along as a correlated scalar subquery (first media
         row per message) rather than a join, which would multiply rows for
         albums, and never as a per-row lookup.
+
+        ``row_accounts`` names the account of each message, in order: without an
+        ``account_id`` two accounts' copies share a chat id and message ids.
         """
         reply_ids_needed = {msg["reply_to_msg_id"] for msg in messages if msg.get("reply_to_msg_id")}
         if not reply_ids_needed:
             return
 
+        sender, is_sender = _sender_details(senders)
         reply_media_type = (
             select(Media.type)
             .where(
@@ -7882,25 +8091,26 @@ class DatabaseAdapter:
         )
         reply_stmt = (
             select(
+                Message.account_id,
                 Message.id,
                 Message.text,
                 Message.sender_name,
-                User.first_name,
-                User.last_name,
-                User.username,
+                sender.first_name,
+                sender.last_name,
+                sender.username,
                 reply_media_type,
                 Message.raw_data,
             )
-            .outerjoin(User, Message.sender_id == User.id)
+            .outerjoin(sender, is_sender)
             .where(and_(Message.chat_id == chat_id, Message.id.in_(reply_ids_needed)))
         )
         if account_id is not None:
             reply_stmt = reply_stmt.where(Message.account_id == account_id)
         reply_result = await session.execute(reply_stmt)
-        reply_rows: dict[int, dict[str, Any]] = {}
+        reply_rows: dict[tuple[int, int], dict[str, Any]] = {}
         for row in reply_result:
             payload_kind, venue_title = _reply_card_kind(row.raw_data)
-            reply_rows[row.id] = {
+            reply_rows[(row.account_id, row.id)] = {
                 "text": row.text,
                 "sender_name": resolve_sender_display_name(
                     row.sender_name, row.first_name, row.last_name, row.username
@@ -7911,10 +8121,10 @@ class DatabaseAdapter:
                 "venue_title": venue_title,
             }
 
-        for msg in messages:
+        for account, msg in zip(row_accounts, messages, strict=True):
             if not msg.get("reply_to_msg_id"):
                 continue
-            reply_row = reply_rows.get(msg["reply_to_msg_id"])
+            reply_row = reply_rows.get((account, msg["reply_to_msg_id"]))
             msg["reply_to_sender_name"] = reply_row["sender_name"] if reply_row else None
             msg["reply_to_media_type"] = reply_row["media_type"] if reply_row else None
             if reply_row and reply_row["venue_title"]:
@@ -8889,6 +9099,7 @@ class DatabaseAdapter:
         hide_pending_media: bool = False,
         hide_service: bool = False,
         pending_media_max_attempts: int | None = None,
+        senders: SenderSource,
     ) -> list[dict[str, Any]]:
         """
         Get messages with user info and media info for web viewer.
@@ -8940,6 +9151,7 @@ class DatabaseAdapter:
         # Padding is not part of the query: the ILIKE fallback would otherwise
         # match " : " literally while the count route matched ":".
         search = (search or "").strip() or None
+        sender, is_sender = _sender_details(senders)
         async with self.db_manager.async_session_factory() as session:
             # Build query with joins - v6.0.0: join on composite key
             # No Media join here: a message can carry SEVERAL media rows (a
@@ -8948,17 +9160,17 @@ class DatabaseAdapter:
             # join meant a page of 50 could deliver far fewer distinct
             # messages — measured 50 rows / 30 messages with 10 three-media
             # heads. Media is batch-attached below from the page's id set,
-            # the same shape versions and reactions already use. The User
-            # join stays: users.id is unique, so it cannot multiply.
+            # the same shape versions and reactions already use. The sender
+            # join stays: it names a whole primary key, so it cannot multiply.
             stmt = (
                 select(
                     Message,
-                    User.first_name,
-                    User.last_name,
-                    User.username,
-                    User.account_deleted_at.label("sender_account_deleted_at"),
+                    sender.first_name,
+                    sender.last_name,
+                    sender.username,
+                    sender.account_deleted_at.label("sender_account_deleted_at"),
                 )
-                .outerjoin(User, Message.sender_id == User.id)
+                .outerjoin(sender, is_sender)
                 .where(Message.chat_id == chat_id)
             )
 
@@ -9121,7 +9333,9 @@ class DatabaseAdapter:
             for account, msg in zip(row_accounts, messages, strict=True):
                 msg["snapshots"] = self._snapshots_for_row(msg, newest_snapshots.get((account, msg["id"]), {}))
 
-            await self._attach_reply_metadata(session, chat_id, messages, account_id)
+            await self._attach_reply_metadata(
+                session, chat_id, messages, account_id, row_accounts=row_accounts, senders=senders
+            )
 
             for msg in messages:
                 msg["version_count"] = version_counts.get(msg["id"], 0)
@@ -9382,6 +9596,7 @@ class DatabaseAdapter:
         topic_id: int | None = None,
         *,
         account_id: int | None = None,
+        senders: SenderSource,
     ) -> dict[str, Any] | None:
         """
         Find message by date with full user/media joins for web viewer.
@@ -9393,18 +9608,20 @@ class DatabaseAdapter:
             target_date: Target date to find message for
             topic_id: Optional forum topic ID to filter messages by thread
             account_id: If set, only this account's messages (None = unscoped until phase 4)
+            senders: Where the sender's details come from
 
         Returns:
             Message dictionary with user and media info, or None
         """
+        sender, is_sender = _sender_details(senders)
         async with self.db_manager.async_session_factory() as session:
             base_stmt = (
                 select(
                     Message,
-                    User.first_name,
-                    User.last_name,
-                    User.username,
-                    User.account_deleted_at.label("sender_account_deleted_at"),
+                    sender.first_name,
+                    sender.last_name,
+                    sender.username,
+                    sender.account_deleted_at.label("sender_account_deleted_at"),
                     Media.id.label("media_id"),
                     Media.type.label("media_type"),
                     Media.file_path.label("media_file_path"),
@@ -9417,7 +9634,7 @@ class DatabaseAdapter:
                     Media.skip_reason.label("media_skip_reason"),
                     Media.downloaded.label("media_downloaded"),
                 )
-                .outerjoin(User, Message.sender_id == User.id)
+                .outerjoin(sender, is_sender)
                 .outerjoin(
                     Media,
                     and_(
@@ -9488,7 +9705,9 @@ class DatabaseAdapter:
             # Reply quote metadata — same helper, same rule as every other read
             # path. It replaces a text-only lookup that resolved less than the
             # message list did for the very same message.
-            await self._attach_reply_metadata(session, chat_id, [msg], account_id)
+            await self._attach_reply_metadata(
+                session, chat_id, [msg], account_id, row_accounts=[row.Message.account_id], senders=senders
+            )
 
             # Get reactions
             reactions = await self.get_reactions(msg["id"], chat_id, account_id=account_id)
@@ -9577,7 +9796,9 @@ class DatabaseAdapter:
             result = await session.execute(stmt.order_by(Chat.account_id))
             return [self._chat_row_to_dict(chat) for chat in result.scalars()]
 
-    async def get_pinned_messages(self, chat_id: int, *, account_id: int | None = None) -> list[dict[str, Any]]:
+    async def get_pinned_messages(
+        self, chat_id: int, *, account_id: int | None = None, senders: SenderSource
+    ) -> list[dict[str, Any]]:
         """Get all pinned messages for a chat, ordered by date descending (newest first).
 
         v6.0.0: Media is now returned as a nested object from the media table.
@@ -9588,14 +9809,15 @@ class DatabaseAdapter:
         metadata (#268) — otherwise one message renders "Reply to <name>" in the
         list and a bare "Reply to / Message" in the pinned view.
         """
+        sender, is_sender = _sender_details(senders)
         async with self.db_manager.async_session_factory() as session:
             stmt = (
                 select(
                     Message,
-                    User.first_name,
-                    User.last_name,
-                    User.username,
-                    User.account_deleted_at.label("sender_account_deleted_at"),
+                    sender.first_name,
+                    sender.last_name,
+                    sender.username,
+                    sender.account_deleted_at.label("sender_account_deleted_at"),
                     Media.id.label("media_id"),
                     Media.type.label("media_type"),
                     Media.file_path.label("media_file_path"),
@@ -9608,7 +9830,7 @@ class DatabaseAdapter:
                     Media.skip_reason.label("media_skip_reason"),
                     Media.downloaded.label("media_downloaded"),
                 )
-                .outerjoin(User, Message.sender_id == User.id)
+                .outerjoin(sender, is_sender)
                 .outerjoin(
                     Media,
                     and_(
@@ -9666,7 +9888,9 @@ class DatabaseAdapter:
                 messages.append(msg)
 
             # One query for the whole pinned list, not one per pinned reply.
-            await self._attach_reply_metadata(session, chat_id, messages, account_id)
+            await self._attach_reply_metadata(
+                session, chat_id, messages, account_id, row_accounts=row_accounts, senders=senders
+            )
 
             # The pinned-only view draws these rows with the chat's renderer, so
             # they carry what the messages page gives a row: the newest kept poll
@@ -9764,6 +9988,7 @@ class DatabaseAdapter:
         to_date: datetime | None = None,
         changed_since: datetime | None = None,
         render: bool = False,
+        senders: SenderSource,
     ):
         """Stream a chat's messages for the viewer's export (async generator).
 
@@ -9801,6 +10026,7 @@ class DatabaseAdapter:
         and ``downloaded`` for the copy; the renderer never writes the path.
         Without it the output is what it always was.
         """
+        sender, is_sender = _sender_details(senders)
         conditions = [Message.chat_id == chat_id]
         if account_id is not None:
             conditions.append(Message.account_id == account_id)
@@ -9825,12 +10051,12 @@ class DatabaseAdapter:
                 Message.is_deleted,
                 Message.deleted_at,
                 Message.raw_data,
-                User.first_name,
-                User.last_name,
-                User.username,
+                sender.first_name,
+                sender.last_name,
+                sender.username,
                 *((Message.reply_to_text, Message.is_pinned) if render else ()),
             )
-            .outerjoin(User, Message.sender_id == User.id)
+            .outerjoin(sender, is_sender)
             .where(*conditions)
             .order_by(*EXPORT_MESSAGE_ORDER)
         )
@@ -9944,6 +10170,7 @@ class DatabaseAdapter:
                 "date": _strip_tz(topic_data.get("date")),
                 "updated_at": utcnow_naive(),
             }
+            values = self._clean(ForumTopic, values)
 
             update_set = {
                 "title": values["title"],
@@ -10049,6 +10276,7 @@ class DatabaseAdapter:
                 "sort_order": folder_data.get("sort_order", 0),
                 "updated_at": utcnow_naive(),
             }
+            values = self._clean(ChatFolder, values)
 
             update_set = {
                 "title": values["title"],
@@ -10369,19 +10597,20 @@ class DatabaseAdapter:
         # a bare `except Exception: logger.warning(...)`, so on PostgreSQL a
         # failed login with a 300-character username left NO audit record at all
         # while the same attack was fully logged on SQLite. NUL bytes kill the
-        # insert the same way (_strip_nul), including in the width-less
+        # insert the same way, including in the width-less
         # user_agent Text column. A scrubbed audit row beats a missing one.
         async with self.db_manager.async_session_factory() as session:
-            entry = ViewerAuditLog(
-                username=_clamp(username, 255),
-                role=_clamp(role, 20),
-                action=_clamp(action, 100),
-                endpoint=_clamp(endpoint, 255),
-                chat_id=chat_id,
-                ip_address=_clamp(ip_address, 45),
-                user_agent=_strip_nul(user_agent),
-            )
-            session.add(entry)
+            entry = {
+                "username": username,
+                "role": role,
+                "action": action,
+                "endpoint": endpoint,
+                "chat_id": chat_id,
+                "ip_address": ip_address,
+                "user_agent": user_agent,
+            }
+            # On SQLite too: both backends keep the same audit row.
+            session.add(ViewerAuditLog(**clean_values(ViewerAuditLog, entry, postgresql=True)))
             await session.commit()
 
     async def get_audit_logs(

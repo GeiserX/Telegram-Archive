@@ -21,7 +21,7 @@ from py_vapid import Vapid
 from py_vapid.utils import b64urlencode
 from pywebpush import WebPushException, webpush
 
-from ..db.adapter import parse_entitlement_column
+from ..db.adapter import SenderSource, parse_entitlement_column, sender_source_for
 from ..message_utils import utcnow_naive
 
 logger = logging.getLogger(__name__)
@@ -352,15 +352,21 @@ class PushNotificationManager:
                         continue
                     if refs is not None and chat_ref not in refs:
                         continue
-                    entitled.append(sub)
+                    entitled.append((sub, accounts, refs))
 
-                live = await self._live_owners(session, {sub.username for sub in entitled if sub.username})
+                live = await self._live_owners(session, {sub.username for sub, _, _ in entitled if sub.username})
 
-                return [
-                    {"endpoint": sub.endpoint, "keys": {"p256dh": sub.p256dh, "auth": sub.auth}}
-                    for sub in entitled
-                    if not sub.username or sub.username in live
-                ]
+            # Outside the session: this can read the account count, and holding
+            # one connection while waiting for a second could drain the pool.
+            return [
+                {
+                    "endpoint": sub.endpoint,
+                    "keys": {"p256dh": sub.p256dh, "auth": sub.auth},
+                    "senders": await sender_source_for(self.db, accounts, refs),
+                }
+                for sub, accounts, refs in entitled
+                if not sub.username or sub.username in live
+            ]
 
         except Exception as e:
             logger.error(f"Failed to get push subscriptions: {e}")
@@ -436,6 +442,7 @@ class PushNotificationManager:
         *,
         account_id: int | None = None,
         chat_ref: str | None = None,
+        account_body: str,
     ) -> int:
         """
         Send push notification to all relevant subscribers.
@@ -450,6 +457,8 @@ class PushNotificationManager:
             tag: Tag for notification grouping/replacement
             account_id: The chat's account, for the entitlement filter
             chat_ref: The chat's opaque ref, for the entitlement filter and tag
+            account_body: Body for the subscribers whose sender details come
+                from the message's own account (``SenderSource.ACCOUNT``)
 
         Returns:
             Number of notifications successfully sent
@@ -483,13 +492,16 @@ class PushNotificationManager:
                 # Generate VAPID headers using py_vapid
                 vapid_headers = self._vapid.sign({"sub": self.config.vapid_contact, "aud": audience})
 
+                senders = sub.get("senders")
+                text = body if senders is SenderSource.ARCHIVE else account_body
+
                 async with semaphore:
                     # webpush() blocks: run it off the event loop and bound it,
                     # or one slow push service stalls the whole viewer.
                     await asyncio.to_thread(
                         webpush,
-                        subscription_info=sub,
-                        data=json.dumps(payload),
+                        subscription_info={"endpoint": sub["endpoint"], "keys": sub["keys"]},
+                        data=json.dumps({**payload, "body": text}),
                         headers=vapid_headers,
                         timeout=_PUSH_TIMEOUT_SECONDS,
                     )
@@ -533,6 +545,7 @@ class PushNotificationManager:
         message_id: int,
         *,
         account_id: int | None = None,
+        account_sender_name: str,
     ) -> int:
         """
         Send notification for a new message.
@@ -546,6 +559,7 @@ class PushNotificationManager:
             message_text: Preview of the message text
             message_id: ID of the message (for click navigation)
             account_id: The chat's account, for the entitlement filter
+            account_sender_name: The sender's name as the chat's own account stored it
 
         Returns:
             Number of notifications sent
@@ -555,6 +569,7 @@ class PushNotificationManager:
 
         title = chat_title
         body = f"{sender_name}: {preview}" if sender_name else preview
+        account_body = f"{account_sender_name}: {preview}" if account_sender_name else preview
 
         return await self.send_notification(
             title=title,
@@ -569,6 +584,7 @@ class PushNotificationManager:
             tag=f"chat-{chat_ref}",  # Group by chat, replace previous
             account_id=account_id,
             chat_ref=chat_ref,
+            account_body=account_body,
         )
 
 

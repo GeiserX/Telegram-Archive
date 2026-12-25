@@ -22,7 +22,7 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.fts import (
     PG_TSQUERY_FROM_SEARCH,
@@ -100,7 +100,9 @@ async def adapter_without_fts():
 
 
 async def _search_ids(adapter_, query: str) -> list[int]:
-    rows = await adapter_.get_messages_paginated(CHAT_ID, limit=50, search=query, account_id=1)
+    rows = await adapter_.get_messages_paginated(
+        CHAT_ID, limit=50, search=query, account_id=1, senders=SenderSource.ARCHIVE
+    )
     return sorted(m["id"] for m in rows)
 
 
@@ -163,7 +165,9 @@ async def test_edits_and_deletes_stay_in_sync(adapter):
 async def test_operator_injection_is_inert(adapter):
     """FTS5 syntax in user input must neither crash nor widen the match."""
     for hostile in ('mundo" OR "cruel', "mundo OR unrelated", 'x" NEAR y --', "(((", "*"):
-        rows = await adapter.get_messages_paginated(CHAT_ID, limit=50, search=hostile, account_id=1)
+        rows = await adapter.get_messages_paginated(
+            CHAT_ID, limit=50, search=hostile, account_id=1, senders=SenderSource.ARCHIVE
+        )
         assert isinstance(rows, list)
     # OR is a quoted term, not an operator: message must contain a word
     # starting with "or" — none does.

@@ -419,6 +419,7 @@ async def _find_export_chat(db, chat: str, account_id: int | None) -> list[dict]
 
 async def export_chat_to_file(db, args, *, media_root: Path | None, tz) -> int:
     """Write the chat ``args`` names to its file, as the viewer exports it. Returns the exit code."""
+    from .db.adapter import SenderSource
     from .web.chat_export import (
         ExportArgumentError,
         export_filename,
@@ -462,7 +463,12 @@ async def export_chat_to_file(db, args, *, media_root: Path | None, tz) -> int:
         pieces = (
             piece.encode("utf-8")
             async for piece in iter_export_json(
-                db, chat_row, window, chat_id=chat_row["id"], account_id=chat_row["account_id"]
+                db,
+                chat_row,
+                window,
+                chat_id=chat_row["id"],
+                account_id=chat_row["account_id"],
+                senders=SenderSource.ARCHIVE,
             )
         )
     else:
@@ -483,6 +489,7 @@ async def export_chat_to_file(db, args, *, media_root: Path | None, tz) -> int:
             window,
             chat_id=chat_row["id"],
             account_id=chat_row["account_id"],
+            senders=SenderSource.ARCHIVE,
             resolve_media=lambda file_path: media_source(file_path, media_root),
             poster=poster,
             tz=tz,

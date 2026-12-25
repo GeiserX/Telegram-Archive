@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import event
 
-from telegram_archive.db.adapter import ChatScope
+from telegram_archive.db.adapter import ChatScope, SenderSource
 
 BASE = datetime(2026, 1, 1, 12, 0, 0)
 UNRESTRICTED = ChatScope(ids=None, accounts=None, refs=None)
@@ -56,7 +56,7 @@ def _tag_scans(adapter):
 
 
 async def _rows(adapter, **filters) -> list[int]:
-    page = await adapter.get_messages_paginated(CHAT, limit=500, account_id=1, **filters)
+    page = await adapter.get_messages_paginated(CHAT, limit=500, account_id=1, **filters, senders=SenderSource.ARCHIVE)
     return sorted(row["id"] for row in page)
 
 

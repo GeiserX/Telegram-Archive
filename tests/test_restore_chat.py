@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, patch
 
 from telethon.errors import FloodWaitError, SlowModeWaitError
 
+from telegram_archive.db.adapter import SenderSource
+
 CHAT = -1001900000002
 SENT = datetime(2026, 10, 1, 10, 38, 0)
 REPO = Path(__file__).resolve().parents[1]
@@ -69,8 +71,15 @@ async def _album(adapter, media_root: Path) -> None:
 async def test_the_adapter_hands_the_restore_every_media_row_in_export_order(real_adapter, tmp_path):
     await _album(real_adapter, tmp_path / "media")
 
-    restore = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT, include_media=True, account_id=1)}
-    plain = {m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)}
+    restore = {
+        m["id"]: m
+        async for m in real_adapter.get_messages_for_export(
+            CHAT, include_media=True, account_id=1, senders=SenderSource.ARCHIVE
+        )
+    }
+    plain = {
+        m["id"]: m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+    }
 
     assert [(f["type"], f["path"]) for f in restore[1]["media_files"]] == [
         ("photo", f"{CHAT}/fixture-0.jpg"),
