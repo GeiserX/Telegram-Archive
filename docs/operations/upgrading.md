@@ -390,7 +390,7 @@ docker compose exec telegram-backup alembic current
 | `10.0.0` | A release. The backup and viewer images publish release tags for `linux/amd64` and `linux/arm64`. |
 | `10` | The latest stable 10.x release. 10.x is the current supported release line: every fix lands there. |
 | `10.0` | The latest stable 10.0.x release. |
-| `9` | The latest stable 9.x release. 9.x is the Python maintenance and rollback line for people who are moving from 9.x. It gets critical and security fixes only, and no new features. It has no end date, and none is promised. For a rollback, use the exact release you recorded. |
+| `9` | The latest stable 9.x release. 9.x is the Python maintenance and rollback line for people who are moving from 9.x. It gets critical and security fixes only, and no new features. We have not set an end date and promise none. For a rollback, use the exact release you recorded. |
 | `edge` | A test build from the main branch. |
 | `latest` | The latest stable 9.x release for now. It moves to 10.x later, so use `10` or `10.0.0` to get 10.0. Candidates and manual rebuilds leave this tag unchanged. |
 | `dev` | A manually published test image for `linux/amd64` only. |

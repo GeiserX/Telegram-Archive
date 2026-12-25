@@ -5,7 +5,7 @@
 | Version | Supported |
 | --- | --- |
 | 10.x (branch `main`) | Yes. This is the current supported release line: every fix lands there. |
-| 9.x (branch `release/9.x`, Docker tag `:9`) | Critical and security fixes only, and no new features. This is the Python maintenance and rollback line for people who are moving from 9.x. It has no end date, and none is promised. |
+| 9.x (branch `release/9.x`, Docker tag `:9`) | Critical and security fixes only, and no new features. This is the Python maintenance and rollback line for people who are moving from 9.x. We have not set an end date and promise none. |
 | Below 9 | No. |
 
 A fix ships in a new release of its line, never in an old tag. Update to the newest
