@@ -26,6 +26,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 defaults:
   run:
     shell: bash
@@ -40,6 +45,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     env:
       ARCH: ${{ matrix.arch }}
       BACKUP: localhost/telegram-archive:${{ matrix.arch }}
