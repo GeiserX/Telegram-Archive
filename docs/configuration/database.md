@@ -185,14 +185,34 @@ You can move an archive that already runs 10.0, and an archive on 9.14.2 or late
 
     The image first creates the tables in PostgreSQL at the newest revision. The script then copies every table except `avatar_history` and compares the row counts. Go on only when it ends with `All tables match! Migration verified successfully.`
 
-7. Start the backup first. On 10.0, this start creates the new folder ids and moves the id sequences that the mover left behind.
+7. Only if you stay on 9.x: move the id sequences that the mover left behind. A 9.x start does not do this, and new rows, such as a new share link, can then fail with a duplicate key. Run this while both containers are still stopped, with your own user and database name:
 
     ```bash
-    docker compose up -d --wait telegram-backup
+    docker compose exec -T postgres psql -U telegram -d telegram_backup -v ON_ERROR_STOP=1 <<'SQL'
+    DO $$
+    DECLARE t text;
+    BEGIN
+      FOR t IN SELECT table_name FROM information_schema.columns
+        WHERE table_schema = current_schema() AND column_name = 'id'
+          AND column_default LIKE 'nextval(%'
+      LOOP
+        EXECUTE format('SELECT setval(pg_get_serial_sequence(%L, ''id''),
+          COALESCE(max(id), 0) + 1, false) FROM %I WHERE id < 2000000000', t, t);
+      END LOOP;
+    END $$;
+    SQL
+    ```
+
+    It ends with `DO`. With an external server, run the same statement with `psql` there. On 10.0, skip this step: the next one does it.
+
+8. Start the backup first. On 10.0, this start creates the new folder ids and moves the id sequences that the mover left behind.
+
+    ```bash
+    docker compose up -d --force-recreate --wait telegram-backup
     docker compose logs telegram-backup | grep -E 'Database schema is up to date|Capture mode|id counters'
     ```
 
-8. If a line says `Could not check the id counters of …`, new rows can fail with a duplicate key. Solve the cause that the line names, restart the backup and look at the log again. See [Duplicate key errors on PostgreSQL](#duplicate-key-errors-on-reactions).
+9. If a line says `Could not check the id counters of …`, new rows can fail with a duplicate key. Solve the cause that the line names, then run both commands of step 8 again. `--force-recreate` gives the backup a new, empty log, so an old warning does not show up again. See [Duplicate key errors on PostgreSQL](#duplicate-key-errors-on-reactions).
 
     When the other two lines appear and there is no such warning, start the viewer. With `LOG_LEVEL=WARNING` or higher, wait only for `Database schema is up to date.` On 9.x the log has other lines, so check instead that `docker compose exec telegram-backup alembic current` prints `044 (head)`.
 
@@ -200,7 +220,7 @@ You can move an archive that already runs 10.0, and an archive on 9.14.2 or late
     docker compose up -d telegram-viewer
     ```
 
-9. Check the result. Compare the counts with your old archive and open sample chats, a search and a media file in the viewer. Verify [live updates](../viewer/live-updates.md) if you use the listener. On 10.0 also run:
+10. Check the result. Compare the counts with your old archive and open sample chats, a search and a media file in the viewer. Verify [live updates](../viewer/live-updates.md) if you use the listener. On 10.0 also run:
 
     ```bash
     docker compose run --rm --no-deps telegram-backup config check
@@ -233,7 +253,7 @@ Messages, viewer accounts and other changes saved after the move stay in Postgre
 
 Without `--sqlite`, the mover takes the first existing file from `SQLITE_PATH`, `DATABASE_PATH`, `DATABASE_DIR/telegram_backup.db` and `DB_PATH`. Then it tries `/data/db/telegram_backup.db`, `/data/backups/telegram_backup.db` and `./telegram_backup.db`. Without `--postgres`, it uses `DATABASE_URL` when that contains `postgresql`, otherwise the `POSTGRES_*` variables, where `POSTGRES_HOST` is required.
 
-It copies each table in primary-key order and merges rows, so a row that already exists in the target is overwritten. Afterwards it resets the `media_transcripts`, `media_versions`, `reaction_history` and `message_snapshots` id sequences and compares row counts table by table. It leaves the sequences of the other tables at the start. The first start of the 10.0 backup moves them, see [Duplicate key errors on PostgreSQL](#duplicate-key-errors-on-reactions).
+It copies each table in primary-key order and merges rows, so a row that already exists in the target is overwritten. Afterwards it resets the `media_transcripts`, `media_versions`, `reaction_history` and `message_snapshots` id sequences and compares row counts table by table. It leaves the sequences of the other tables at the start. The first start of the 10.0 backup moves them, and on 9.x you move them in step 7. See [Duplicate key errors on PostgreSQL](#duplicate-key-errors-on-reactions).
 
 To combine two archives, SQLite or PostgreSQL in any mix, use `archive-tg merge`. See [Merge two archives](../operations/maintenance.md#merge-two-archives).
 
