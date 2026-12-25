@@ -23,6 +23,16 @@ With pip, install `telegram-archive`. To upgrade 9.x in place, run `python -m pi
 
 To stay on Python 9.x, pin both images to `:9` (see the [9.x README](https://github.com/GeiserX/Telegram-Archive/blob/v9.16.2/README.md) and [9.x Compose file](https://github.com/GeiserX/Telegram-Archive/blob/v9.16.2/docker-compose.yml)). Read [Upgrading to 10.0](https://geiserx.github.io/Archive-TG/operations/upgrading/#upgrading-to-100) before switching.
 
+## Android testers wanted
+
+**We need your help.** If you find Archive TG useful, please join the Google Play test of [its Android app](https://github.com/GeiserX/Archive-TG-Android). Google only lets us publish it after 12 people have been in the test for 14 days in a row.
+
+1. Join the [testers group](https://groups.google.com/g/geiserx-android-testers) with the Google account you use in the Play Store.
+2. Open the [test page](https://play.google.com/apps/testing/io.github.geiserx.tgarchive) with the same account and tap **Become a tester**.
+3. Tap **download it on Google Play**, install the app, and keep it installed until the test ends.
+
+More details and help: [issue #1137](https://github.com/GeiserX/Archive-TG/issues/1137).
+
 ## Features
 
 - Saves new messages, their media, edits and reactions the moment they happen, and runs a daily full pass that fetches only what is new to fill in anything the live connection missed.
