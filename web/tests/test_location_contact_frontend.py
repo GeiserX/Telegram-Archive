@@ -9,7 +9,7 @@ import json
 import re
 import unittest
 
-from page import CRATES
+from page import rust_strings
 from test_deleted_messages_frontend import _MOMENT
 from test_frontend_bootstrap import INDEX_HTML, _run_setup_program
 
@@ -328,9 +328,8 @@ class TestCards(unittest.TestCase):
         js = self._run("[...METADATA_ONLY_TYPES].sort()")
         self.assertEqual(js, sorted(METADATA_ONLY_MEDIA_TYPES))
         # The list above is still the server's.
-        rust = (CRATES / "ta-messages" / "src" / "media.rs").read_text(encoding="utf-8")
-        body = rust.split("pub const METADATA_ONLY_MEDIA_TYPES: &[&str] = &[", 1)[1].split("];", 1)[0]
-        self.assertEqual(re.findall(r'"(\w+)"', body), list(METADATA_ONLY_MEDIA_TYPES))
+        rust = rust_strings("ta-messages/src/media.rs", "METADATA_ONLY_MEDIA_TYPES")
+        self.assertEqual(rust, list(METADATA_ONLY_MEDIA_TYPES))
 
 
 class TestNoFileForAMetadataOnlyRow(unittest.TestCase):
