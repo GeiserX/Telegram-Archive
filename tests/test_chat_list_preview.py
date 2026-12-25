@@ -31,7 +31,7 @@ from datetime import datetime, timedelta
 import pytest
 from test_frontend_bootstrap import INDEX_HTML, NODE, _run_setup_program
 
-from telegram_archive.db.adapter import CHAT_PREVIEW_TEXT_LENGTH, ChatScope
+from telegram_archive.db.adapter import CHAT_PREVIEW_TEXT_LENGTH, ChatScope, SenderSource
 
 BASE = datetime(2026, 3, 1, 10, 0, 0)
 
@@ -98,7 +98,7 @@ async def add_media(adapter, chat_id: int, message_id: int, media_type: str, acc
 
 
 async def previews(adapter, **kwargs) -> dict[tuple[int, int], dict | None]:
-    rows = await adapter.get_all_chats(with_preview=True, **kwargs)
+    rows = await adapter.get_all_chats(with_preview=True, **kwargs, senders=SenderSource.ARCHIVE)
     return {(row["account_id"], row["id"]): row["preview"] for row in rows}
 
 
@@ -188,7 +188,7 @@ class TestTheCopyAndTheGrant:
         """The folded row opens account 1's copy, so it previews account 1's copy."""
         await self.seed_shared(real_adapter)
 
-        rows = await real_adapter.get_all_chats(fold_shared=True, with_preview=True)
+        rows = await real_adapter.get_all_chats(fold_shared=True, with_preview=True, senders=SenderSource.ARCHIVE)
 
         assert [(row["account_id"], row["preview"]["text"]) for row in rows] == [(1, "account one copy")]
 
@@ -196,7 +196,7 @@ class TestTheCopyAndTheGrant:
         await self.seed_shared(real_adapter)
 
         rows = await real_adapter.get_all_chats(
-            scope=ChatScope.build(accounts={1}), fold_shared=True, with_preview=True
+            scope=ChatScope.build(accounts={1}), fold_shared=True, with_preview=True, senders=SenderSource.ARCHIVE
         )
 
         assert [(row["account_id"], row["preview"]["text"]) for row in rows] == [(1, "account one copy")]
@@ -209,7 +209,10 @@ class TestTheCopyAndTheGrant:
         shared = next(row for row in await real_adapter.get_all_chats() if row["account_id"] == 2)
 
         rows = await real_adapter.get_all_chats(
-            scope=ChatScope.build(refs={shared["ref"]}), fold_shared=True, with_preview=True
+            scope=ChatScope.build(refs={shared["ref"]}),
+            fold_shared=True,
+            with_preview=True,
+            senders=SenderSource.ARCHIVE,
         )
 
         assert [row["preview"]["text"] for row in rows] == ["only account two has this"]

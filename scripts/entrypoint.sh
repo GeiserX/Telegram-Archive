@@ -31,15 +31,26 @@ import time
 import psycopg2
 from urllib.parse import unquote, urlparse
 
+from telegram_archive.db.base import DATABASE_URL_ADVICE, database_address_is_certain, database_error_reason
+
 # Build connection URL from the same DATABASE_URL-preferred contract the app uses.
 # urlparse does not decode percent-encoding, but RFC 3986 requires reserved
 # characters in credentials to be encoded - psycopg2 needs the decoded values.
 raw_url = os.getenv('DATABASE_URL', '')
+server = None
 if raw_url:
     normalized = raw_url.replace('postgresql+asyncpg://', 'postgresql://', 1).replace('postgres://', 'postgresql://', 1)
-    parsed = urlparse(normalized)
-    host = unquote(parsed.hostname or 'localhost')
-    port = str(parsed.port or 5432)
+    try:
+        parsed = urlparse(normalized)
+        host = unquote(parsed.hostname or 'localhost')
+        port = str(parsed.port or 5432)
+    except ValueError as e:
+        # Its message quotes the text it could not read, which can be a part of the password.
+        print(f'ERROR: DATABASE_URL cannot be read ({type(e).__name__}). {DATABASE_URL_ADVICE}')
+        sys.exit(1)
+    if not database_address_is_certain(raw_url):
+        # Host and port can then be pieces of the password.
+        server = 'the server in DATABASE_URL'
     user = unquote(parsed.username or 'telegram')
     password = unquote(parsed.password or '')
     db = unquote((parsed.path or '/telegram_backup').lstrip('/'))
@@ -50,7 +61,8 @@ else:
     password = os.getenv('POSTGRES_PASSWORD', '')
     db = os.getenv('POSTGRES_DB', 'telegram_backup')
 
-print(f'Connecting to PostgreSQL at {host}:{port}...')
+server = server or f'{host}:{port}'
+print(f'Connecting to PostgreSQL at {server}...')
 
 # Retry logic - wait for PostgreSQL to be ready
 max_retries = 30
@@ -67,8 +79,10 @@ for attempt in range(max_retries):
             print(f'PostgreSQL not ready (attempt {attempt + 1}/{max_retries}), waiting {retry_delay}s...')
             time.sleep(retry_delay)
         else:
-            print(f'ERROR: Could not connect to PostgreSQL at {host}:{port} after {max_retries} attempts')
-            print(f'Error: {e}')
+            print(f'ERROR: Could not connect to PostgreSQL at {server} after {max_retries} attempts')
+            # libpq starts like this when the server or the network answered, not when it cannot read a setting.
+            answered = str(e).startswith(('connection to server ', 'could not translate host name '))
+            print(f'Error: {database_error_reason(e, raw_url, answered=answered)}')
             sys.exit(1)
 
 cur = conn.cursor()

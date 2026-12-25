@@ -19,12 +19,13 @@ from telegram_archive.telegram_backup import TelegramBackup
 def _backup_with_mock_db() -> TelegramBackup:
     backup = TelegramBackup.__new__(TelegramBackup)
     backup.db = MagicMock()
-    backup.db.insert_messages_batch = AsyncMock()
+    backup.db.insert_messages_batch = AsyncMock(return_value={})
     backup.db.insert_media = AsyncMock()
     backup.db.reconcile_reactions = AsyncMock()
     backup.db.get_message_ids_with_reaction_rows = AsyncMock(return_value=set())
     backup.db.upsert_user = AsyncMock()
     backup.account_id = 1
+    backup.config = MagicMock()
     return backup
 
 

@@ -43,7 +43,7 @@ os.environ.setdefault("BACKUP_PATH", tempfile.mkdtemp(prefix="ta_test_badges_"))
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from telegram_archive.db.adapter import ChatScope
+from telegram_archive.db.adapter import ChatScope, SenderSource
 from telegram_archive.web import main as web_main
 
 BASE = datetime(2026, 3, 1, 10, 0, 0)
@@ -234,8 +234,8 @@ class TestSenderAccountLabelling:
     async def test_each_account_s_own_messages_name_their_account(self, real_adapter):
         await self.seed_two_owners(real_adapter)
 
-        from_one = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=1)
-        from_two = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=2)
+        from_one = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=1, senders=SenderSource.ARCHIVE)
+        from_two = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=2, senders=SenderSource.ARCHIVE)
 
         by_id = {row["id"]: row["sender_account_id"] for row in from_one + from_two}
         assert by_id[7100] == 1  # the first account speaking
@@ -246,7 +246,7 @@ class TestSenderAccountLabelling:
         """The field is derived from the sender, not from the reader's grant."""
         await self.seed_two_owners(real_adapter)
 
-        rows = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=2)
+        rows = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=2, senders=SenderSource.ARCHIVE)
 
         assert [row["sender_account_id"] for row in rows] == [2]
 
@@ -266,7 +266,7 @@ class TestSenderAccountLabelling:
             account_id=1,
         )
 
-        rows = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=1)
+        rows = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=1, senders=SenderSource.ARCHIVE)
 
         assert rows[0]["sender_account_id"] is None
 
@@ -275,9 +275,9 @@ class TestSenderAccountLabelling:
         await self.seed_two_owners(real_adapter)
         await real_adapter.sync_pinned_messages(SHARED_GROUP, [7101], account_id=2)
 
-        pinned = await real_adapter.get_pinned_messages(SHARED_GROUP, account_id=2)
+        pinned = await real_adapter.get_pinned_messages(SHARED_GROUP, account_id=2, senders=SenderSource.ARCHIVE)
         by_date = await real_adapter.find_message_by_date_with_joins(
-            SHARED_GROUP, BASE + timedelta(minutes=1), account_id=2
+            SHARED_GROUP, BASE + timedelta(minutes=1), account_id=2, senders=SenderSource.ARCHIVE
         )
 
         assert [row["sender_account_id"] for row in pinned] == [2]
@@ -326,7 +326,7 @@ class TestSenderAccountLabelling:
             return await original()
 
         real_adapter._account_owner_ids = counted
-        rows = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=1)
+        rows = await real_adapter.get_messages_paginated(SHARED_GROUP, account_id=1, senders=SenderSource.ARCHIVE)
         real_adapter._account_owner_ids = original
 
         assert len(rows) == 2  # the fixture put two messages under account 1

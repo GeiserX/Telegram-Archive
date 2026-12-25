@@ -20,6 +20,7 @@ import pytest
 from sqlalchemy import select
 
 from telegram_archive import telegram_backup
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.db.models import Account, Chat, CustomEmoji
 
 CHAT_ID = -100930
@@ -200,7 +201,7 @@ class TestViewerSendsStrings:
         )
         assert _custom(by_date["raw_data"]["entities"])[0]["document_id"] == str(SUN)
         # The archive itself keeps the integer.
-        stored = await real_adapter.get_messages_paginated(CHAT_ID, limit=5, account_id=1)
+        stored = await real_adapter.get_messages_paginated(CHAT_ID, limit=5, account_id=1, senders=SenderSource.ARCHIVE)
         assert _custom(stored[0]["raw_data"]["entities"])[0]["document_id"] == SUN
 
     async def test_the_versions_route(self, main_mod, real_adapter):

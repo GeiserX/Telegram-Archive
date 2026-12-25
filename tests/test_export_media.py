@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncResult, AsyncSession
 
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.db.models import Media, MediaVersion, MessageVersion
 from telegram_archive.export_backup import BackupExporter
 
@@ -160,7 +161,9 @@ def _text_version(message_id: int, text: str, when: datetime, **extra) -> Messag
 class TestViewerExport:
     async def test_lists_the_current_and_the_earlier_media_every_transcript_names(self, real_adapter):
         old_id, new_id = await _voice_replaced_on_edit(real_adapter)
-        (message,) = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        (message,) = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
 
         assert message["media"] == [_voice(new_id, "1270_second.ogg", 9000, 9)]
         (version,) = message["versions"]
@@ -176,9 +179,16 @@ class TestViewerExport:
         """``scripts/restore_chat.py`` uploads the files again; the export route never asks for the path."""
         await _voice_replaced_on_edit(real_adapter)
         await _message(real_adapter, 1271, text="plain", when=SENT + timedelta(minutes=5))
-        plain = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        plain = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         assert all("media_path" not in m and "media_type" not in m for m in plain)
-        restore = [m async for m in real_adapter.get_messages_for_export(CHAT, include_media=True, account_id=1)]
+        restore = [
+            m
+            async for m in real_adapter.get_messages_for_export(
+                CHAT, include_media=True, account_id=1, senders=SenderSource.ARCHIVE
+            )
+        ]
         assert [(m["id"], m["media_type"], m["media_path"]) for m in restore] == [
             (1270, "voice", "fixture/1270_second.ogg"),
             (1271, None, None),
@@ -186,7 +196,9 @@ class TestViewerExport:
 
     async def test_a_message_without_media_lists_none(self, real_adapter):
         await _message(real_adapter, 1, text="plain")
-        (message,) = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        (message,) = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         assert (message["media"], message["versions"]) == ([], [])
 
     async def test_a_message_with_two_media_rows_lists_both_once(self, real_adapter):
@@ -197,7 +209,9 @@ class TestViewerExport:
                 {"id": media_id, "message_id": 1, "chat_id": CHAT, "type": "photo", "downloaded": downloaded},
                 account_id=1,
             )
-        exported = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        exported = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         assert [(m["id"], [media["media_id"] for media in m["media"]]) for m in exported] == [
             (1, ["fixture-b", "fixture-c", "fixture-a"])
         ]
@@ -213,7 +227,9 @@ class TestViewerExport:
             ),
             _text_version(1, "plain draft", SENT + timedelta(minutes=1), source="sync"),
         )
-        (message,) = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        (message,) = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         assert [
             (v["text"], v["source"], v["entities"], v["rich_message"], v["media"]) for v in message["versions"]
         ] == [
@@ -231,7 +247,9 @@ class TestViewerExport:
             _media_version(1, 2, SENT + timedelta(minutes=3)),
             _text_version(1, "caption two", SENT + timedelta(minutes=5)),
         )
-        (message,) = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        (message,) = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         got = [
             (v["text"], v["date"], v.get("media_only", False), [media["media_id"] for media in v["media"]])
             for v in message["versions"]
@@ -259,7 +277,9 @@ class TestViewerExport:
         await _message(real_adapter, 1, text="final")
         await _store(real_adapter, _text_version(1, "stored first", SENT, id=900001))
         await _store(real_adapter, _text_version(1, "stored second", SENT, id=900002), _media_version(1, 1, SENT))
-        (message,) = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        (message,) = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         assert [(v["text"], len(v["media"])) for v in message["versions"]] == [
             ("stored first", 0),
             ("stored second", 1),
@@ -289,7 +309,7 @@ class TestViewerExport:
             return row
 
         with patch.object(AsyncResult, "__anext__", counting):
-            stream = real_adapter.get_messages_for_export(CHAT, account_id=1)
+            stream = real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
             exported = [await anext(stream)]
             # Message 1 and its media, plus at most one row ahead in each statement.
             assert len(fetched) <= 6
@@ -325,7 +345,9 @@ class TestViewerExport:
             return original(conditions).order_by(None).order_by(table_id.asc())
 
         with patch.object(real_adapter, query, by_table_id), pytest.raises(RuntimeError, match="out of step"):
-            _ = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+            _ = [
+                m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+            ]
 
 
 class TestCliExport:
@@ -402,7 +424,9 @@ class TestLocationsAndContacts:
 
     async def test_viewer_export_puts_the_payload_beside_the_media(self, real_adapter):
         await _location(real_adapter)
-        (message,) = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+        (message,) = [
+            m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+        ]
         assert message["media_payload"] == {"geo": GEO}
         assert [(media["media_id"], media["type"]) for media in message["media"]] == [(f"{CHAT}_1_geo", "geo")]
 
@@ -454,7 +478,9 @@ class TestOneSnapshot:
     async def test_viewer_export(self, real_adapter):
         voice, audio = await _voice_with_audio_twin(real_adapter)
         with _twin_cleanup_after_first_read(real_adapter):
-            (message,) = [m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1)]
+            (message,) = [
+                m async for m in real_adapter.get_messages_for_export(CHAT, account_id=1, senders=SenderSource.ARCHIVE)
+            ]
         assert [media["media_id"] for media in message["media"]] == [audio, voice]
         assert [row["media_id"] for row in message["transcripts"]] == [audio]
 

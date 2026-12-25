@@ -459,6 +459,7 @@ class TestMigrateTable:
 
         # Target session
         mock_tgt_session = AsyncMock()
+        mock_tgt_session.run_sync.side_effect = lambda function: function(MagicMock())
         mock_target, _ = _make_mock_manager(session_mock=mock_tgt_session)
 
         result = await _migrate_table(mock_source, mock_target, Metadata, batch_size=1000)
@@ -732,6 +733,7 @@ class TestMigrateTableProgressLogging:
         mock_source, _ = _make_mock_manager(session_mock=mock_src_session)
 
         mock_tgt_session = AsyncMock()
+        mock_tgt_session.run_sync.side_effect = lambda function: function(MagicMock())
         mock_target, _ = _make_mock_manager(session_mock=mock_tgt_session)
 
         result = await _migrate_table(mock_source, mock_target, Metadata, batch_size=20000)

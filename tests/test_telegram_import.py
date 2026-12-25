@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,6 +23,9 @@ from telegram_archive.telegram_import import (
     parse_from_id,
     parse_html_date,
 )
+
+# The real method returns the messages it could not store: normally none.
+DatabaseMock = partial(AsyncMock, **{"insert_messages_batch.return_value": {}})
 
 
 class TestParseFromId(unittest.TestCase):
@@ -312,7 +316,7 @@ class TestTelegramImporterRun(unittest.TestCase):
             }
         )
 
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -338,7 +342,7 @@ class TestTelegramImporterRun(unittest.TestCase):
             }
         )
 
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -377,7 +381,7 @@ class TestTelegramImporterRun(unittest.TestCase):
             }
         )
 
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -415,7 +419,7 @@ class TestTelegramImporterRun(unittest.TestCase):
                 ],
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -458,7 +462,7 @@ class TestTelegramImporterRun(unittest.TestCase):
         )
 
         media_dir = os.path.join(self.temp_dir, "media")
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -501,7 +505,7 @@ class TestTelegramImporterRun(unittest.TestCase):
                 ],
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -537,7 +541,7 @@ class TestTelegramImporterRun(unittest.TestCase):
                 ],
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -572,7 +576,7 @@ class TestTelegramImporterRun(unittest.TestCase):
             }
         )
         media_dir = Path(self.temp_dir, "media")
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -614,7 +618,7 @@ class TestTelegramImporterRun(unittest.TestCase):
                 ],
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -667,7 +671,7 @@ class TestTelegramImporterRun(unittest.TestCase):
                 ],
             }
         )
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -713,7 +717,7 @@ class TestTelegramImporterRun(unittest.TestCase):
             }
         )
 
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -727,7 +731,7 @@ class TestTelegramImporterRun(unittest.TestCase):
         db.insert_media.assert_not_called()
 
     def test_missing_result_json(self):
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -745,7 +749,7 @@ class TestTelegramImporterRun(unittest.TestCase):
             encoding="utf-8",
         )
         os.symlink(outside_result, Path(self.export_dir, "result.json"))
-        importer = TelegramImporter(AsyncMock(), os.path.join(self.temp_dir, "media"), account_id=1)
+        importer = TelegramImporter(DatabaseMock(), os.path.join(self.temp_dir, "media"), account_id=1)
 
         with self.assertRaises(FileNotFoundError):
             self._run(importer.run(self.export_dir))
@@ -755,7 +759,7 @@ class TestTelegramImporterRun(unittest.TestCase):
         outside_html = Path(self.temp_dir, "outside-messages.html")
         outside_html.write_text(SAMPLE_HTML_MESSAGE, encoding="utf-8")
         os.symlink(outside_html, Path(self.export_dir, "messages.html"))
-        importer = TelegramImporter(AsyncMock(), os.path.join(self.temp_dir, "media"), account_id=1)
+        importer = TelegramImporter(DatabaseMock(), os.path.join(self.temp_dir, "media"), account_id=1)
 
         with self.assertRaises(FileNotFoundError):
             self._run(importer.run(self.export_dir, chat_id_override=42))
@@ -778,7 +782,7 @@ class TestTelegramImporterRun(unittest.TestCase):
             }
         )
 
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -803,7 +807,7 @@ class TestTelegramImporterRun(unittest.TestCase):
             }
         )
 
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1317,7 +1321,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
 
     def test_html_import_requires_chat_id(self):
         self._write_html(SAMPLE_HTML_MESSAGE)
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1330,7 +1334,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
 
     def test_html_import_basic(self):
         self._write_html(SAMPLE_HTML_MESSAGE)
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1356,7 +1360,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
 
     def test_html_import_dry_run(self):
         self._write_html(SAMPLE_HTML_MESSAGE)
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1379,7 +1383,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
             f.write(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
 
         media_dir = os.path.join(self.temp_dir, "media")
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1410,7 +1414,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
             os.path.join(photos_dir, "photo_1@15-01-2024_10-00-00.jpg"), "JPEG", quality=70
         )
 
-        db = AsyncMock()
+        db = DatabaseMock()
         db.has_media_for_message = AsyncMock(return_value=False)
         db.get_last_message_id.return_value = 0
         db.get_chat_stats.return_value = {"messages": 0}
@@ -1429,7 +1433,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
         with open(os.path.join(photos_dir, "photo_1@15-01-2024_10-00-00.jpg"), "wb") as f:
             f.write(b"\x00" * 50)
 
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1444,7 +1448,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
 
     def test_html_import_forwarded(self):
         self._write_html(SAMPLE_HTML_FORWARDED)
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1459,7 +1463,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
 
     def test_html_import_reply(self):
         self._write_html(SAMPLE_HTML_REPLY)
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1492,7 +1496,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
                 f,
             )
 
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1507,7 +1511,7 @@ class TestHtmlImportIntegration(unittest.TestCase):
 
     def test_no_export_files_raises_error(self):
         """Neither result.json nor messages.html should raise FileNotFoundError."""
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1562,7 +1566,7 @@ class TestImportCursorGuard(unittest.TestCase):
 
     def test_partial_export_leaves_cursor_untouched_and_warns(self):
         self._write_export([self._msg(8000), self._msg(8001)])
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1580,7 +1584,7 @@ class TestImportCursorGuard(unittest.TestCase):
 
     def test_head_covering_export_advances_cursor(self):
         self._write_export([self._msg(1), self._msg(2)])
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1593,7 +1597,7 @@ class TestImportCursorGuard(unittest.TestCase):
 
     def test_existing_higher_cursor_is_never_lowered(self):
         self._write_export([self._msg(1), self._msg(2)])
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1606,7 +1610,7 @@ class TestImportCursorGuard(unittest.TestCase):
 
     def test_date_skipped_message_cannot_raise_the_cursor(self):
         self._write_export([self._msg(1), self._msg(2), self._msg(3, date=None)])
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)
@@ -1641,7 +1645,7 @@ class TestImportFidelity(unittest.TestCase):
             json.dump(data, f)
 
     def _importer(self):
-        db = AsyncMock()
+        db = DatabaseMock()
         # No sweep-archived media by default: a truthy mock would make the
         # importer's duplicate guard skip every media insert.
         db.has_media_for_message = AsyncMock(return_value=False)

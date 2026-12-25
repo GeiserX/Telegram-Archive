@@ -113,7 +113,7 @@ def test_message_payload_gets_a_media_url_whatever_the_storage_id(main_mod, stor
     chat = main_mod.ChatContext(account_id=1, chat_id=CHAT_ID, ref=CHAT_REF, type="channel")
     message = {"id": MSG_ID, "sender_id": None, "media": _row(storage_id)}
 
-    main_mod._attach_message_payload_urls([message], chat)
+    main_mod._attach_message_payload_urls([message], chat, main_mod._get_cached_avatar_path)
 
     assert message["media"]["id"] == f"{MSG_ID}_video"
     assert message["media"]["url"] == f"/media/{CHAT_REF}/{MSG_ID}_video"
@@ -126,7 +126,7 @@ def test_payload_never_ships_the_chat_id_to_the_browser(main_mod):
     chat = main_mod.ChatContext(account_id=1, chat_id=CHAT_ID, ref=CHAT_REF, type="channel")
     message = {"id": MSG_ID, "sender_id": None, "media": _row(IMPORT_ID)}
 
-    main_mod._attach_message_payload_urls([message], chat)
+    main_mod._attach_message_payload_urls([message], chat, main_mod._get_cached_avatar_path)
 
     assert str(CHAT_ID) not in str(message["media"]["id"])
     assert str(CHAT_ID) not in str(message["media"]["url"])
@@ -136,7 +136,7 @@ def test_media_with_no_type_gets_no_url_rather_than_a_broken_one(main_mod):
     chat = main_mod.ChatContext(account_id=1, chat_id=CHAT_ID, ref=CHAT_REF, type="channel")
     message = {"id": MSG_ID, "sender_id": None, "media": _row(IMPORT_ID, media_type=None)}
 
-    main_mod._attach_message_payload_urls([message], chat)
+    main_mod._attach_message_payload_urls([message], chat, main_mod._get_cached_avatar_path)
 
     assert message["media"]["url"] is None
 

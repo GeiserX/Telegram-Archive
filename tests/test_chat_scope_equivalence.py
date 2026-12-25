@@ -35,7 +35,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import text
 
-from telegram_archive.db.adapter import ChatScope
+from telegram_archive.db.adapter import ChatScope, SenderSource
 
 BASE_DATE = datetime(2026, 2, 1, 9, 0, 0)
 
@@ -314,7 +314,9 @@ async def test_folder_counts_honour_an_empty_grant(seeded_adapter):
 async def test_chat_search_count_describes_the_page(seeded_adapter):
     """The viewer's "1 of N" count must match the rows the search paginator returns."""
     count = await seeded_adapter.count_messages_for_search(700000001, search="scope", account_id=1)
-    page = await seeded_adapter.get_messages_paginated(700000001, search="scope", account_id=1, limit=100)
+    page = await seeded_adapter.get_messages_paginated(
+        700000001, search="scope", account_id=1, limit=100, senders=SenderSource.ARCHIVE
+    )
     assert count == len(page) == 3
 
 

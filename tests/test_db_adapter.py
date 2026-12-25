@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from telegram_archive.db.adapter import DatabaseAdapter, _strip_tz, retry_on_locked
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource, _strip_tz, retry_on_locked
 from telegram_archive.db.models import Message, MessageVersion
 
 # ============================================================
@@ -2101,11 +2101,15 @@ class TestGetChatStatsKeptChanges:
             assert stats["edited_messages"] == 3
             # The "Edited only" list holds the same rows the count counts, newest
             # first, and only this chat's and this account's.
-            listed = await adapter.get_messages_paginated(-500, account_id=1, edited_only=True)
+            listed = await adapter.get_messages_paginated(
+                -500, account_id=1, edited_only=True, senders=SenderSource.ARCHIVE
+            )
             assert sorted(row["id"] for row in listed) == [2, 3, 4]
-            both = await adapter.get_messages_paginated(-500, account_id=1, edited_only=True, deleted_only=True)
+            both = await adapter.get_messages_paginated(
+                -500, account_id=1, edited_only=True, deleted_only=True, senders=SenderSource.ARCHIVE
+            )
             assert [row["id"] for row in both] == [2]
-            plain = await adapter.get_messages_paginated(-500, account_id=1)
+            plain = await adapter.get_messages_paginated(-500, account_id=1, senders=SenderSource.ARCHIVE)
             assert len(plain) == 5
             empty = await adapter.get_chat_stats(-999, account_id=1, with_kept_changes=True)
             assert empty["deleted_messages"] == 0
@@ -2246,7 +2250,7 @@ class TestGetMessagesPaginated:
         # Mock get_reactions to return empty
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.get_messages_paginated(chat_id=100, limit=50)
+        result = await adapter.get_messages_paginated(chat_id=100, limit=50, senders=SenderSource.ARCHIVE)
         assert len(result) == 1
         assert result[0]["id"] == 10
         assert result[0]["first_name"] == "Alice"
@@ -2300,7 +2304,7 @@ class TestGetMessagesPaginated:
             _owner_map_result(),
         ]
 
-        result = await adapter.get_messages_paginated(chat_id=100)
+        result = await adapter.get_messages_paginated(chat_id=100, senders=SenderSource.ARCHIVE)
         assert result[0]["media"] is not None
         assert result[0]["media"]["type"] == "photo"
         assert result[0]["media"]["file_path"] == "/path/photo.jpg"
@@ -2317,7 +2321,9 @@ class TestGetMessagesPaginated:
 
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.get_messages_paginated(chat_id=100, before_date=datetime(2025, 6, 1), before_id=50)
+        result = await adapter.get_messages_paginated(
+            chat_id=100, before_date=datetime(2025, 6, 1), before_id=50, senders=SenderSource.ARCHIVE
+        )
         assert result == []
 
     @pytest.mark.asyncio
@@ -2333,7 +2339,7 @@ class TestGetMessagesPaginated:
         mock_session.execute.return_value = mock_result
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        await adapter.get_messages_paginated(chat_id=100, before_id=224, limit=50)
+        await adapter.get_messages_paginated(chat_id=100, before_id=224, limit=50, senders=SenderSource.ARCHIVE)
 
         stmt = mock_session.execute.await_args_list[0].args[0]
         assert "messages.id <" in str(stmt.whereclause)
@@ -2356,7 +2362,7 @@ class TestGetMessagesPaginated:
         mock_session.execute.return_value = mock_result
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.get_messages_paginated(chat_id=100, after_id=224, limit=50)
+        result = await adapter.get_messages_paginated(chat_id=100, after_id=224, limit=50, senders=SenderSource.ARCHIVE)
 
         stmt = mock_session.execute.await_args_list[0].args[0]
         assert "messages.id >" in str(stmt.whereclause)
@@ -2376,7 +2382,7 @@ class TestGetMessagesPaginated:
         mock_session.execute.return_value = mock_result
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        await adapter.get_messages_paginated(chat_id=100, limit=2, offset=4)
+        await adapter.get_messages_paginated(chat_id=100, limit=2, offset=4, senders=SenderSource.ARCHIVE)
 
         stmt = mock_session.execute.await_args.args[0]
         order_by = list(stmt._order_by_clauses)
@@ -2397,7 +2403,7 @@ class TestGetMessagesPaginated:
 
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.get_messages_paginated(chat_id=100, search="keyword")
+        result = await adapter.get_messages_paginated(chat_id=100, search="keyword", senders=SenderSource.ARCHIVE)
         assert result == []
 
     @pytest.mark.asyncio
@@ -2412,7 +2418,7 @@ class TestGetMessagesPaginated:
 
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.get_messages_paginated(chat_id=100, topic_id=5)
+        result = await adapter.get_messages_paginated(chat_id=100, topic_id=5, senders=SenderSource.ARCHIVE)
         assert result == []
 
     @pytest.mark.asyncio
@@ -2428,7 +2434,7 @@ class TestGetMessagesPaginated:
 
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.get_messages_paginated(chat_id=100)
+        result = await adapter.get_messages_paginated(chat_id=100, senders=SenderSource.ARCHIVE)
         assert result[0]["raw_data"] == {"key": "value"}
 
     @pytest.mark.asyncio
@@ -2444,7 +2450,7 @@ class TestGetMessagesPaginated:
 
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.get_messages_paginated(chat_id=100)
+        result = await adapter.get_messages_paginated(chat_id=100, senders=SenderSource.ARCHIVE)
         assert result[0]["raw_data"] == {}
 
     @pytest.mark.asyncio
@@ -2470,6 +2476,7 @@ class TestGetMessagesPaginated:
 
         # Third execute call: batched reply-text lookup returns (id, text) rows.
         reply_row = MagicMock()
+        reply_row.account_id = row.Message.account_id
         reply_row.id = 39
         reply_row.text = "Original message text"
         reply_result = MagicMock()
@@ -2494,7 +2501,7 @@ class TestGetMessagesPaginated:
             _owner_map_result(),
         ]
 
-        result = await adapter.get_messages_paginated(chat_id=100)
+        result = await adapter.get_messages_paginated(chat_id=100, senders=SenderSource.ARCHIVE)
         assert result[0]["reply_to_text"] == "Original message text"[:100]
 
     @pytest.mark.asyncio
@@ -2530,7 +2537,7 @@ class TestGetMessagesPaginated:
             _empty_history_result() if "reaction_history" in str(stmt) else mock_result
         )
 
-        result = await adapter.get_messages_paginated(chat_id=100)
+        result = await adapter.get_messages_paginated(chat_id=100, senders=SenderSource.ARCHIVE)
         reactions = result[0]["reactions"]
         emojis = {r["emoji"] for r in reactions}
         assert "thumbsup" in emojis
@@ -2708,7 +2715,7 @@ class TestGetPinnedMessages:
         mock_result.all.return_value = [row]
         mock_session.execute.return_value = mock_result
 
-        result = await adapter.get_pinned_messages(100)
+        result = await adapter.get_pinned_messages(100, senders=SenderSource.ARCHIVE)
         assert len(result) == 1
         assert result[0]["id"] == 10
         assert result[0]["media"]["type"] == "photo"
@@ -2723,7 +2730,7 @@ class TestGetPinnedMessages:
         mock_result.all.return_value = []
         mock_session.execute.return_value = mock_result
 
-        result = await adapter.get_pinned_messages(100)
+        result = await adapter.get_pinned_messages(100, senders=SenderSource.ARCHIVE)
         assert result == []
 
     @pytest.mark.asyncio
@@ -2767,7 +2774,7 @@ class TestGetPinnedMessages:
         mock_result.all.return_value = [row]
         mock_session.execute.return_value = mock_result
 
-        result = await adapter.get_pinned_messages(100)
+        result = await adapter.get_pinned_messages(100, senders=SenderSource.ARCHIVE)
         assert result[0]["media"] is None
 
 
@@ -3525,7 +3532,7 @@ class TestFindMessageByDateWithJoins:
 
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.find_message_by_date_with_joins(100, datetime(2025, 5, 1))
+        result = await adapter.find_message_by_date_with_joins(100, datetime(2025, 5, 1), senders=SenderSource.ARCHIVE)
         assert result is not None
         assert result["id"] == 10
         assert result["first_name"] == "Alice"
@@ -3548,7 +3555,7 @@ class TestFindMessageByDateWithJoins:
         mock_session.execute.side_effect = [result1, result2, _owner_map_result()]
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.find_message_by_date_with_joins(100, datetime(2025, 12, 1))
+        result = await adapter.find_message_by_date_with_joins(100, datetime(2025, 12, 1), senders=SenderSource.ARCHIVE)
         assert result is not None
         assert result["id"] == 5
 
@@ -3570,7 +3577,7 @@ class TestFindMessageByDateWithJoins:
         mock_session.execute.side_effect = [result1, result2, result3, _owner_map_result()]
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.find_message_by_date_with_joins(100, datetime(2020, 1, 1))
+        result = await adapter.find_message_by_date_with_joins(100, datetime(2020, 1, 1), senders=SenderSource.ARCHIVE)
         assert result is not None
         assert result["id"] == 1
 
@@ -3585,9 +3592,7 @@ class TestFindMessageByDateWithJoins:
         mock_session.execute.return_value = empty
 
         result = await adapter.find_message_by_date_with_joins(
-            100,
-            datetime(2025, 1, 1),
-            topic_id=7,
+            100, datetime(2025, 1, 1), topic_id=7, senders=SenderSource.ARCHIVE
         )
 
         assert result is None
@@ -3607,7 +3612,7 @@ class TestFindMessageByDateWithJoins:
 
         mock_session.execute.return_value = empty
 
-        result = await adapter.find_message_by_date_with_joins(999, datetime(2025, 1, 1))
+        result = await adapter.find_message_by_date_with_joins(999, datetime(2025, 1, 1), senders=SenderSource.ARCHIVE)
         assert result is None
 
     @pytest.mark.asyncio
@@ -3623,7 +3628,7 @@ class TestFindMessageByDateWithJoins:
 
         adapter.get_reactions = AsyncMock(return_value=[])
 
-        result = await adapter.find_message_by_date_with_joins(100, datetime(2025, 1, 1))
+        result = await adapter.find_message_by_date_with_joins(100, datetime(2025, 1, 1), senders=SenderSource.ARCHIVE)
         assert result["media"] is not None
         assert result["media"]["type"] == "video"
 

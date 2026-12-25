@@ -17,7 +17,7 @@ from sqlalchemy import select, update
 from telethon import events
 from telethon.tl.types import User
 
-from telegram_archive.db.adapter import ChatScope
+from telegram_archive.db.adapter import ChatScope, SenderSource
 from telegram_archive.db.models import Chat
 from telegram_archive.db.models import User as UserRow
 from telegram_archive.telegram_backup import TelegramBackup
@@ -186,15 +186,20 @@ async def test_message_rows_carry_the_sender_deletion(real_adapter):
     await _seed_group_message(real_adapter, 401, 1, pinned=True)
     await _seed_group_message(real_adapter, 402, 2)
 
-    rows = {row["id"]: row for row in await real_adapter.get_messages_paginated(-5001, account_id=1)}
+    rows = {
+        row["id"]: row
+        for row in await real_adapter.get_messages_paginated(-5001, account_id=1, senders=SenderSource.ARCHIVE)
+    }
     assert rows[1]["sender_account_deleted_at"] is not None
     assert rows[1]["first_name"] == "Sample"
     assert rows[2]["sender_account_deleted_at"] is None
 
-    pinned = await real_adapter.get_pinned_messages(-5001, account_id=1)
+    pinned = await real_adapter.get_pinned_messages(-5001, account_id=1, senders=SenderSource.ARCHIVE)
     assert [row["sender_account_deleted_at"] is not None for row in pinned] == [True]
 
-    by_date = await real_adapter.find_message_by_date_with_joins(-5001, datetime(2026, 1, 1), account_id=1)
+    by_date = await real_adapter.find_message_by_date_with_joins(
+        -5001, datetime(2026, 1, 1), account_id=1, senders=SenderSource.ARCHIVE
+    )
     assert by_date["id"] == 1
     assert by_date["sender_account_deleted_at"] is not None
 

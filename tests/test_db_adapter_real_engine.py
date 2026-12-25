@@ -23,6 +23,7 @@ The PostgreSQL leg skips when no server is reachable; see conftest.
 import json
 from datetime import datetime, timedelta
 
+from telegram_archive.db.adapter import SenderSource
 from telegram_archive.db.models import SyncStatus
 
 BASE_DATE = datetime(2026, 3, 1, 12, 0, 0)
@@ -110,7 +111,7 @@ class TestMessageUpsertConflictRealEngine:
         assert await real_adapter.insert_message(_message(900003, 10, text="hello"), account_id=1) is True
         assert await real_adapter.insert_message(_message(900003, 10, text="hello"), account_id=1) is False
 
-        messages = await real_adapter.get_messages_paginated(900003, limit=10)
+        messages = await real_adapter.get_messages_paginated(900003, limit=10, senders=SenderSource.ARCHIVE)
         assert len(messages) == 1
         assert messages[0]["text"] == "hello"
         assert await real_adapter.get_message_versions(900003, 10) == []
@@ -128,7 +129,7 @@ class TestMessageUpsertConflictRealEngine:
         edited["edit_date"] = BASE_DATE + timedelta(minutes=5)
         await real_adapter.insert_message(edited, account_id=1)
 
-        messages = await real_adapter.get_messages_paginated(900004, limit=10)
+        messages = await real_adapter.get_messages_paginated(900004, limit=10, senders=SenderSource.ARCHIVE)
         assert len(messages) == 1
         assert messages[0]["text"] == "second"
 
@@ -142,8 +143,12 @@ class TestMessageUpsertConflictRealEngine:
         await real_adapter.insert_message(_message(900005, 12, text="in chat A"), account_id=1)
         await real_adapter.insert_message(_message(900006, 12, text="in chat B"), account_id=1)
 
-        assert (await real_adapter.get_messages_paginated(900005, limit=10))[0]["text"] == "in chat A"
-        assert (await real_adapter.get_messages_paginated(900006, limit=10))[0]["text"] == "in chat B"
+        assert (await real_adapter.get_messages_paginated(900005, limit=10, senders=SenderSource.ARCHIVE))[0][
+            "text"
+        ] == "in chat A"
+        assert (await real_adapter.get_messages_paginated(900006, limit=10, senders=SenderSource.ARCHIVE))[0][
+            "text"
+        ] == "in chat B"
 
 
 class TestEditHideRealEngine:
@@ -187,10 +192,17 @@ class TestEditHideRealEngine:
 
         stats = await real_adapter.get_chat_stats(chat, account_id=1, with_kept_changes=True)
         assert stats["edited_messages"] == 4
-        listed = await real_adapter.get_messages_paginated(chat, account_id=1, edited_only=True)
+        listed = await real_adapter.get_messages_paginated(
+            chat, account_id=1, edited_only=True, senders=SenderSource.ARCHIVE
+        )
         assert sorted(row["id"] for row in listed) == [2, 3, 4, 5]
 
-        rows = {row["id"]: row for row in await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)}
+        rows = {
+            row["id"]: row
+            for row in await real_adapter.get_messages_paginated(
+                chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE
+            )
+        }
         # The raw fields stay as captured: the date is kept, the flag beside it.
         assert rows[1]["edit_date"] == edited_at
         assert rows[1]["edit_hide"] == 1
@@ -231,7 +243,12 @@ class TestEditHideRealEngine:
         assert await real_adapter.fill_edit_hide(chat, 4, edited_at + timedelta(minutes=1), 1, account_id=1) is False
 
         assert await real_adapter.get_unflagged_edit_ids(chat, account_id=1) == {4}
-        rows = {row["id"]: row for row in await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)}
+        rows = {
+            row["id"]: row
+            for row in await real_adapter.get_messages_paginated(
+                chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE
+            )
+        }
         assert (rows[1]["edit_hide"], rows[1]["text"], rows[1]["edit_date"]) == (1, "reacted", edited_at)
         assert (rows[2]["edit_hide"], rows[2]["text"], rows[2]["edit_date"]) == (1, "reacted too", edited_at)
         assert (rows[3]["edit_hide"], rows[3]["text"]) == (1, "filled")
@@ -261,7 +278,7 @@ class TestOlderReadTextRealEngine:
         # The same read written twice records one version (change_hash).
         await real_adapter.insert_messages_batch([backup_row], account_id=1)
 
-        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)
+        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE)
         assert (rows[0]["text"], rows[0]["edit_date"]) == ("second text", edited_at)
         versions = await real_adapter.get_message_versions(chat, 1, account_id=1)
         assert [(v["text"], v["date"]) for v in versions] == [("first text", BASE_DATE)]
@@ -277,7 +294,7 @@ class TestOlderReadTextRealEngine:
         await real_adapter.insert_message(stored, account_id=1)
         await real_adapter.insert_message(_message(chat, 1, text="first **text**"), account_id=1)
 
-        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)
+        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE)
         assert rows[0]["text"] == "second text"
         assert await real_adapter.get_message_versions(chat, 1, account_id=1) == []
 
@@ -307,7 +324,7 @@ def _formatted(chat_id: int, message_id: int, text: str, entities: list | None, 
 
 
 async def _raw(adapter, chat_id: int, message_id: int) -> dict:
-    rows = await adapter.get_messages_paginated(chat_id, account_id=1, limit=10)
+    rows = await adapter.get_messages_paginated(chat_id, account_id=1, limit=10, senders=SenderSource.ARCHIVE)
     raw = next(row for row in rows if row["id"] == message_id)["raw_data"]
     return raw if isinstance(raw, dict) else json.loads(raw or "{}")
 
@@ -355,7 +372,7 @@ class TestVersionFormattingRealEngine:
             ("Meet at nine", BASE_DATE, BOLD, "listener")
         ]
         assert isinstance(versions[0]["captured_at"], datetime)
-        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)
+        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE)
         assert rows[0]["edit_date"] == edited_at
         assert await _raw_entities(real_adapter, chat, 1) == ITALIC
         stats = await real_adapter.get_chat_stats(chat, account_id=1, with_kept_changes=True)
@@ -441,7 +458,12 @@ class TestVersionFormattingRealEngine:
                 ("Meet at nine", BASE_DATE, BOLD, "backup")
             ]
             assert await _raw_entities(real_adapter, chat, message_id) == now
-        rows = {row["id"]: row for row in await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)}
+        rows = {
+            row["id"]: row
+            for row in await real_adapter.get_messages_paginated(
+                chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE
+            )
+        }
         assert rows[1]["edit_date"] == edited_at
         assert rows[2]["edit_date"] == edited_at
         assert await _raw(real_adapter, chat, 2) == {"webpage": {"url": "https://keep.example"}}
@@ -467,7 +489,7 @@ class TestVersionFormattingRealEngine:
         )
         await real_adapter.insert_messages_batch([read], account_id=1)
 
-        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)
+        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE)
         assert rows[0]["text"] == "Plan at ten!"
         assert await _raw(real_adapter, chat, 1) == {"webpage": {"url": "https://keep.example"}}
         versions = await real_adapter.get_message_versions(chat, 1, account_id=1)
@@ -700,7 +722,12 @@ class TestVersionFormattingRealEngine:
         await real_adapter.insert_messages_batch([read], account_id=1)
 
         assert outcome == "noop"
-        rows = {row["id"]: row for row in await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)}
+        rows = {
+            row["id"]: row
+            for row in await real_adapter.get_messages_paginated(
+                chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE
+            )
+        }
         for message_id in (1, 2):
             assert await _raw_entities(real_adapter, chat, message_id) == BOLD
             assert rows[message_id]["edit_date"] is None
@@ -722,7 +749,12 @@ class TestVersionFormattingRealEngine:
         older = _formatted(chat, 2, "Meet at nine", BOLD, keeps_older_text=True, version_source="backup")
         await real_adapter.insert_messages_batch([older], account_id=1)
 
-        rows = {row["id"]: row for row in await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)}
+        rows = {
+            row["id"]: row
+            for row in await real_adapter.get_messages_paginated(
+                chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE
+            )
+        }
         assert await _raw_entities(real_adapter, chat, 1) == BOLD
         raw_1 = rows[1]["raw_data"] if isinstance(rows[1]["raw_data"], dict) else json.loads(rows[1]["raw_data"])
         assert raw_1["forward_from_name"] == "Channel A"
@@ -775,7 +807,7 @@ class TestEmptyFormattingListRealEngine:
         assert [(v["text"], v["date"], v["entities"], v["source"]) for v in versions] == [
             ("Meet at nine", BASE_DATE, None, "listener")
         ]
-        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)
+        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE)
         assert rows[0]["edit_date"] == edited_at
         assert await _raw_entities(real_adapter, chat, 1) == BOLD
         stats = await real_adapter.get_chat_stats(chat, account_id=1, with_kept_changes=True)
@@ -793,7 +825,7 @@ class TestEmptyFormattingListRealEngine:
 
         versions = await real_adapter.get_message_versions(chat, 1, account_id=1)
         assert [(v["text"], v["entities"], v["source"]) for v in versions] == [("Meet at nine", None, "backup")]
-        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)
+        rows = await real_adapter.get_messages_paginated(chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE)
         assert rows[0]["edit_date"] == edited_at
         assert await _raw_entities(real_adapter, chat, 1) == BOLD
 
@@ -821,7 +853,12 @@ class TestEmptyFormattingListRealEngine:
         await real_adapter.insert_messages_batch([read], account_id=1)
 
         assert outcome == "noop"
-        rows = {row["id"]: row for row in await real_adapter.get_messages_paginated(chat, account_id=1, limit=10)}
+        rows = {
+            row["id"]: row
+            for row in await real_adapter.get_messages_paginated(
+                chat, account_id=1, limit=10, senders=SenderSource.ARCHIVE
+            )
+        }
         for message_id in (1, 2):
             assert await real_adapter.get_message_versions(chat, message_id, account_id=1) == []
             assert await _raw_entities(real_adapter, chat, message_id) == BOLD
@@ -910,12 +947,12 @@ class TestPaginationRealEngine:
                 _message(900007, 100 + index, text=f"m{index}", offset_minutes=index), account_id=1
             )
 
-        first = await real_adapter.get_messages_paginated(900007, limit=4)
+        first = await real_adapter.get_messages_paginated(900007, limit=4, senders=SenderSource.ARCHIVE)
         assert [m["id"] for m in first] == [105, 104, 103, 102]
 
         cursor = first[-1]
         second = await real_adapter.get_messages_paginated(
-            900007, limit=4, before_date=cursor["date"], before_id=cursor["id"]
+            900007, limit=4, before_date=cursor["date"], before_id=cursor["id"], senders=SenderSource.ARCHIVE
         )
         assert [m["id"] for m in second] == [101, 100]
 
@@ -929,12 +966,12 @@ class TestPaginationRealEngine:
         await real_adapter.insert_message(_message(900008, 200, text="100% done", offset_minutes=0), account_id=1)
         await real_adapter.insert_message(_message(900008, 201, text="nothing here", offset_minutes=1), account_id=1)
 
-        hits = await real_adapter.get_messages_paginated(900008, limit=10, search="100%")
+        hits = await real_adapter.get_messages_paginated(900008, limit=10, search="100%", senders=SenderSource.ARCHIVE)
         assert [m["id"] for m in hits] == [200]
 
         # A bare "%" must match only the row that literally contains one.
         # Unescaped it is the match-everything wildcard and would return both.
-        bare = await real_adapter.get_messages_paginated(900008, limit=10, search="%")
+        bare = await real_adapter.get_messages_paginated(900008, limit=10, search="%", senders=SenderSource.ARCHIVE)
         assert [m["id"] for m in bare] == [200]
 
     async def test_trgm_index_exists_on_postgresql(self, real_adapter):
@@ -1041,7 +1078,7 @@ class TestPageLimitCountsMessagesRealEngine:
     async def test_page_of_50_returns_50_distinct_messages(self, real_adapter):
         await self._seed(real_adapter, 900100)
 
-        page = await real_adapter.get_messages_paginated(900100, limit=50)
+        page = await real_adapter.get_messages_paginated(900100, limit=50, senders=SenderSource.ARCHIVE)
 
         ids = [m["id"] for m in page]
         assert len(ids) == 50, f"page shortfall: {len(ids)}"
@@ -1051,7 +1088,7 @@ class TestPageLimitCountsMessagesRealEngine:
     async def test_multi_row_media_attaches_one_deterministic_row(self, real_adapter):
         await self._seed(real_adapter, 900101)
 
-        page = await real_adapter.get_messages_paginated(900101, limit=50)
+        page = await real_adapter.get_messages_paginated(900101, limit=50, senders=SenderSource.ARCHIVE)
         by_id = {m["id"]: m for m in page}
 
         # msg 60: its plain photo row is NOT downloaded — the downloaded
@@ -1158,7 +1195,7 @@ class TestImportedMediaAddressingRealEngine:
         key = None
         for _ in range(10):  # a stalled cursor would spin here forever
             page = await real_adapter.get_media_paginated(
-                chat_id, limit=limit, account_id=1, **({"before_key": key} if key else {})
+                chat_id, limit=limit, account_id=1, **({"before_key": key} if key else {}), senders=SenderSource.ARCHIVE
             )
             if not page["items"]:
                 break

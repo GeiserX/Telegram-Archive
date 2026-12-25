@@ -21,7 +21,7 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Base, Chat, Media, Message, User
 
@@ -118,12 +118,14 @@ async def adapter():
 
 async def _walk_forward(adapter: DatabaseAdapter, page_size: int) -> list[dict]:
     """Page forward from the oldest row to exhaustion."""
-    first = await adapter.get_media_paginated(CHAT_ID, limit=1_000)
+    first = await adapter.get_media_paginated(CHAT_ID, limit=1_000, senders=SenderSource.ARCHIVE)
     oldest = first["items"][-1]
     collected = [oldest]
     cursor = oldest["id"]
     while True:
-        page = await adapter.get_media_paginated(CHAT_ID, limit=page_size, after_id=cursor)
+        page = await adapter.get_media_paginated(
+            CHAT_ID, limit=page_size, after_id=cursor, senders=SenderSource.ARCHIVE
+        )
         collected.extend(page["items"])
         if not page["has_more"]:
             break
@@ -134,11 +136,13 @@ async def _walk_forward(adapter: DatabaseAdapter, page_size: int) -> list[dict]:
 
 async def _walk_backward(adapter: DatabaseAdapter, page_size: int) -> list[dict]:
     """Page backward from the newest row to exhaustion."""
-    page = await adapter.get_media_paginated(CHAT_ID, limit=page_size)
+    page = await adapter.get_media_paginated(CHAT_ID, limit=page_size, senders=SenderSource.ARCHIVE)
     collected = list(page["items"])
     while page["has_more"]:
         cursor = page["items"][-1]["id"]
-        page = await adapter.get_media_paginated(CHAT_ID, limit=page_size, before_id=cursor)
+        page = await adapter.get_media_paginated(
+            CHAT_ID, limit=page_size, before_id=cursor, senders=SenderSource.ARCHIVE
+        )
         collected.extend(page["items"])
     return collected
 
@@ -164,17 +168,23 @@ class TestForwardWalk:
         assert same_day == [8, 9, 89, 98, 99, 100]
 
     async def test_forward_page_is_ordered_oldest_first(self, adapter):
-        page = await adapter.get_media_paginated(CHAT_ID, limit=4, after_id=_media_id(CHAT_ID, 8))
+        page = await adapter.get_media_paginated(
+            CHAT_ID, limit=4, after_id=_media_id(CHAT_ID, 8), senders=SenderSource.ARCHIVE
+        )
         assert [item["message_id"] for item in page["items"]] == [9, 89, 98, 99]
         assert page["has_more"] is True
 
     async def test_has_more_false_on_the_last_forward_page(self, adapter):
-        page = await adapter.get_media_paginated(CHAT_ID, limit=50, after_id=_media_id(CHAT_ID, 3653))
+        page = await adapter.get_media_paginated(
+            CHAT_ID, limit=50, after_id=_media_id(CHAT_ID, 3653), senders=SenderSource.ARCHIVE
+        )
         assert [item["message_id"] for item in page["items"]] == [3739]
         assert page["has_more"] is False
 
     async def test_newest_row_has_no_forward_page(self, adapter):
-        page = await adapter.get_media_paginated(CHAT_ID, limit=50, after_id=_media_id(CHAT_ID, 3739))
+        page = await adapter.get_media_paginated(
+            CHAT_ID, limit=50, after_id=_media_id(CHAT_ID, 3739), senders=SenderSource.ARCHIVE
+        )
         assert page == {"items": [], "has_more": False}
 
     async def test_forward_and_backward_walks_are_exact_reverses(self, adapter):
@@ -184,7 +194,7 @@ class TestForwardWalk:
 
     async def test_forward_walk_respects_the_type_filter(self, adapter):
         page = await adapter.get_media_paginated(
-            CHAT_ID, media_types=["photo"], limit=50, after_id=_media_id(CHAT_ID, 8)
+            CHAT_ID, media_types=["photo"], limit=50, after_id=_media_id(CHAT_ID, 8), senders=SenderSource.ARCHIVE
         )
         assert page == {"items": [], "has_more": False}
 
@@ -192,8 +202,12 @@ class TestForwardWalk:
 class TestForwardCursorContract:
     async def test_unknown_token_returns_an_empty_page(self, adapter):
         """Matches the backward path exactly, so a client can treat both alike."""
-        forward = await adapter.get_media_paginated(CHAT_ID, limit=50, after_id="no_such_media_id")
-        backward = await adapter.get_media_paginated(CHAT_ID, limit=50, before_id="no_such_media_id")
+        forward = await adapter.get_media_paginated(
+            CHAT_ID, limit=50, after_id="no_such_media_id", senders=SenderSource.ARCHIVE
+        )
+        backward = await adapter.get_media_paginated(
+            CHAT_ID, limit=50, before_id="no_such_media_id", senders=SenderSource.ARCHIVE
+        )
         assert forward == {"items": [], "has_more": False}
         assert backward == {"items": [], "has_more": False}
 
@@ -201,8 +215,10 @@ class TestForwardCursorContract:
         """A cursor from a chat the caller did not ask for must not shape this
         chat's window, and must be indistinguishable from a deleted token."""
         foreign = _media_id(OTHER_CHAT_ID, 555)
-        page = await adapter.get_media_paginated(CHAT_ID, limit=50, after_id=foreign)
-        deleted = await adapter.get_media_paginated(CHAT_ID, limit=50, after_id="deleted_token")
+        page = await adapter.get_media_paginated(CHAT_ID, limit=50, after_id=foreign, senders=SenderSource.ARCHIVE)
+        deleted = await adapter.get_media_paginated(
+            CHAT_ID, limit=50, after_id="deleted_token", senders=SenderSource.ARCHIVE
+        )
         assert page == deleted == {"items": [], "has_more": False}
 
     async def test_both_cursors_is_rejected(self, adapter):
@@ -212,9 +228,10 @@ class TestForwardCursorContract:
                 limit=50,
                 before_id=_media_id(CHAT_ID, 3739),
                 after_id=_media_id(CHAT_ID, 8),
+                senders=SenderSource.ARCHIVE,
             )
 
     async def test_no_cursor_still_returns_the_newest_page(self, adapter):
-        page = await adapter.get_media_paginated(CHAT_ID, limit=2)
+        page = await adapter.get_media_paginated(CHAT_ID, limit=2, senders=SenderSource.ARCHIVE)
         assert [item["message_id"] for item in page["items"]] == [3739, 3653]
         assert page["has_more"] is True

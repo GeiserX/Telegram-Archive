@@ -24,7 +24,7 @@ from alembic.operations import Operations
 from sqlalchemy import select
 
 from telegram_archive.config import Config
-from telegram_archive.db.adapter import DatabaseAdapter
+from telegram_archive.db.adapter import DatabaseAdapter, SenderSource
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Media
 from telegram_archive.telegram_backup import TelegramBackup
@@ -302,7 +302,7 @@ class TestViewerSurfaces:
         await adapter.upsert_chat({"id": CHAT_ID, "type": "channel", "title": "Chat A"}, account_id=1)
         await _seed(adapter, "big", 1, type="video", file_size=5000, downloaded=False, skip_reason="oversize")
 
-        messages = await adapter.get_messages_paginated(CHAT_ID, limit=10, account_id=1)
+        messages = await adapter.get_messages_paginated(CHAT_ID, limit=10, account_id=1, senders=SenderSource.ARCHIVE)
         media = [m["media"] for m in messages if m["id"] == 1][0]
 
         assert media["skip_reason"] == "oversize"
@@ -552,10 +552,12 @@ class TestOtherMessageRoutesCarryTheReason:
             account_id=1,
         )
 
-        pinned = await adapter.get_pinned_messages(CHAT_ID, account_id=1)
+        pinned = await adapter.get_pinned_messages(CHAT_ID, account_id=1, senders=SenderSource.ARCHIVE)
         assert pinned[0]["media"]["skip_reason"] == "oversize"
 
-        jumped = await adapter.find_message_by_date_with_joins(CHAT_ID, datetime(2026, 7, 3, 9, 1), None, account_id=1)
+        jumped = await adapter.find_message_by_date_with_joins(
+            CHAT_ID, datetime(2026, 7, 3, 9, 1), None, account_id=1, senders=SenderSource.ARCHIVE
+        )
         assert jumped["media"]["skip_reason"] == "oversize"
 
 
@@ -713,7 +715,7 @@ class TestGalleryNeverShowsASkippedRow:
         await _seed(adapter, "big", 2, type="photo", file_size=5000, downloaded=False, skip_reason="oversize")
         await _seed(adapter, "doc", 3, type="photo", downloaded=False, skip_reason="filtered")
 
-        page = await adapter.get_media_paginated(CHAT_ID, limit=10, account_id=1)
+        page = await adapter.get_media_paginated(CHAT_ID, limit=10, account_id=1, senders=SenderSource.ARCHIVE)
 
         assert [item["id"] for item in page["items"]] == ["have"]
 
