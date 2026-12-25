@@ -15,7 +15,7 @@ PYTHON_DOTENV_DISABLED=1 ALLOW_ANONYMOUS_VIEWER=true \
   cargo run --locked --manifest-path rust/Cargo.toml --bin telegram-archive-viewer
 ```
 
-Visit <http://127.0.0.1:8000/>. Stop the process with Ctrl+C. Remove the temporary demo directory once you finish. For automated checks see the [API comparison](../../parity/viewer/README.md).
+Visit <http://127.0.0.1:8000/>. Stop the process with Ctrl+C. Remove the temporary demo directory once you finish. The [browser check](../../parity/browser/README.md) does this in Chrome.
 
 ## Configuration
 

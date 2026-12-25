@@ -705,7 +705,7 @@ mod replay_record_tests {
     #[tokio::test]
     async fn replay_statistics_use_the_step_clock() {
         let fixture: Fixture = serde_json::from_str(include_str!(
-            "../../../../parity/backup/fixtures/shared_document.json"
+            "../../tests/shared_document.json"
         ))
         .unwrap();
         let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -725,7 +725,7 @@ mod replay_record_tests {
     #[tokio::test]
     async fn private_owner_and_reused_document_keep_their_record_flags() {
         let mut fixture: Fixture = serde_json::from_str(include_str!(
-            "../../../../parity/backup/fixtures/shared_document.json"
+            "../../tests/shared_document.json"
         ))
         .unwrap();
         let step = fixture.steps.remove(0);

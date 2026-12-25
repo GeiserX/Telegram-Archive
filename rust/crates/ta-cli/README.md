@@ -34,8 +34,5 @@ import. Stop archive writers before migration or merge.
 
 ## Verification
 
-Run `cargo test -p ta-cli` from the Rust workspace. From the repository root,
-run the [command comparison](../../parity/commands/README.md) and the
-[transfer checks](../../parity/transfer/README.md) against a freshly built
-binary. The checks use disposable archives and synthetic data. They do not
-exercise a live Telegram account.
+Run `cargo test -p ta-cli` from the Rust workspace. The tests use disposable
+archives and synthetic data. They do not exercise a live Telegram account.
