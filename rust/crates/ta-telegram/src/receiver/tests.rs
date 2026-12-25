@@ -517,6 +517,86 @@ async fn a_waiting_message_of_a_new_channel_holds_the_account_position() {
     assert_eq!(all, [ChannelState { id: 3, pts: 70 }]);
 }
 
+/// Other chats never stop, so the queue is never quiet. The new channel's post
+/// still comes, and only after it the account position is saved.
+#[tokio::test]
+async fn a_busy_account_does_not_hold_back_a_new_channel() {
+    let (mut receiver, world) = start(&[(ACCOUNT, 5, 6), (1, 10, 10)]).await;
+    world.lock().unwrap().pts.insert(3, 70);
+    let busy = tokio::spawn(async move {
+        loop {
+            {
+                let mut world = world.lock().unwrap();
+                let post = world.post(1);
+                world.send(vec![post]);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let begin = Instant::now();
+    let mut all = Vec::new();
+    while !all.contains(&(3, 70)) {
+        assert!(
+            begin.elapsed() < Duration::from_secs(5),
+            "still held after {all:?}"
+        );
+        all.extend(ids(&receiver.next().await.unwrap()));
+        receiver.sync_update_state().await.unwrap();
+        let state = receiver.session.updates_state().await.unwrap();
+        let came = all.contains(&(3, 70));
+        assert_eq!(state.pts, if came { 6 } else { 5 });
+        assert_eq!(state.channels.iter().any(|c| c.id == 3), came);
+    }
+    busy.abort();
+    all.retain(|(chat, _)| *chat == 1);
+    assert!(all.iter().map(|m| m.1).eq(11..11 + all.len() as i32));
+}
+
+/// The count was one too high. One silence then lets all new channels go.
+#[tokio::test]
+async fn new_channels_share_one_wait() {
+    let (mut receiver, world) = start(&[(ACCOUNT, 5, 6)]).await;
+    let posts: Vec<_> = (11..=30).map(|chat| (chat, 70)).collect();
+    world.lock().unwrap().pts.extend(posts.iter().copied());
+    assert_eq!(ids(&receiver.next().await.unwrap()), [(ACCOUNT, 6)]);
+    receiver.fresh.iter_mut().for_each(|f| f.0 += 1);
+    let begin = Instant::now();
+    let mut all = Vec::new();
+    while all.len() < posts.len() {
+        all.extend(ids(&receiver.next().await.unwrap()));
+    }
+    assert_eq!(all, posts);
+    assert!(begin.elapsed() >= SETTLE && begin.elapsed() < SETTLE * 10);
+}
+
+/// While a post of a new channel is held, the next one arrives. The channel
+/// must not begin at that one.
+#[tokio::test]
+async fn a_held_message_of_a_new_channel_goes_before_the_next_one() {
+    for only_notice in [false, true] {
+        let (mut receiver, world) = start(&[(ACCOUNT, 5, 6)]).await;
+        let peer = PeerInfo::Channel {
+            id: 3,
+            auth: Some(PeerAuth::from_hash(300)),
+            kind: None,
+        };
+        receiver.session.cache_peer(peer).await.unwrap();
+        world.lock().unwrap().pts.insert(3, 70);
+        assert_eq!(ids(&receiver.next().await.unwrap()), [(ACCOUNT, 6)]);
+        {
+            let mut world = world.lock().unwrap();
+            let post = world.post(3);
+            world.send(vec![if only_notice {
+                too_long(3, Some(71))
+            } else {
+                post
+            }]);
+        }
+        let all = drain(&mut receiver, QUIET).await;
+        assert_eq!(all, [(3, 70), (3, 71)], "{only_notice}");
+    }
+}
+
 #[tokio::test]
 async fn a_reconnect_brings_each_missed_channel_message_once() {
     let (mut receiver, world) = start(&[(ACCOUNT, 5, 5), (1, 10, 10), (2, 20, 20)]).await;
@@ -880,6 +960,43 @@ async fn a_new_channel_during_the_first_checks_keeps_its_hash() {
     assert_eq!(world.lock().unwrap().asked, [(1, 10), (2, 10), (3, 68)]);
 }
 
+/// The earlier post of a new channel is the last of many updates that waited
+/// before the receiver's own queue. Its newest one waits for all of them.
+#[tokio::test(start_paused = true)]
+async fn a_new_channel_waits_for_the_whole_queue_of_the_start() {
+    let (session, rx, world) = setup(&[(ACCOUNT, 5, 6), (1, 10, 10)]).await;
+    let server = Server(world.clone());
+    let backup = Backup {
+        wire: &server,
+        session: &*session,
+        retry: Retry::ONCE,
+        account: None,
+    };
+    {
+        let mut world = world.lock().unwrap();
+        world.pts.insert(3, 70);
+        let mut posts: Vec<_> = (0..300).map(|_| world.post(1)).collect();
+        posts.push(world.post(3));
+        world.post(3);
+        for post in posts {
+            world.send(vec![post]);
+        }
+    }
+    let mut listener = Inbox::attach(&mut Some(Inbox::new(rx)), backup, |rx| {
+        UpdatesReceiver::create(server.clone(), session.clone(), rx, CATCH_UP)
+    })
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    let wait = Duration::from_millis(QUIET);
+    while let Ok(batch) = tokio::time::timeout(wait, listener.batch()).await {
+        got.extend(ids(batch.unwrap()));
+        listener.ack().await.unwrap();
+    }
+    got.retain(|(chat, _)| *chat == 3);
+    assert_eq!(got, [(3, 71), (3, 72)]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn many_failing_channels_are_asked_slowly_with_one_warning() {
     let mut chats: Vec<_> = (1..=20).map(|id| (id, 10, 11)).collect();
@@ -1003,6 +1120,14 @@ async fn play(seed: u64) {
         .collect();
     let (mut receiver, world) = start(&chats).await;
     let mut seen: BTreeMap<i64, i32> = chats.iter().map(|c| (c.0, c.1)).collect();
+    // One channel has no stored position. It starts anywhere, then misses none.
+    let peer = PeerInfo::Channel {
+        id: 7,
+        auth: Some(PeerAuth::from_hash(700)),
+        kind: None,
+    };
+    receiver.session.cache_peer(peer).await.unwrap();
+    world.lock().unwrap().pts.insert(7, 10);
     world.lock().unwrap().random = Some(Random(seed));
     for round in 0.. {
         if round < 60 {
@@ -1013,8 +1138,8 @@ async fn play(seed: u64) {
             receiver.channel_flood = Flood::default();
             let mut world = world.lock().unwrap();
             world.random = None;
-            for (chat, ..) in &chats {
-                let post = world.post(*chat);
+            for chat in 0..=7 {
+                let post = world.post(chat);
                 world.send(vec![post]);
             }
         }
@@ -1026,18 +1151,20 @@ async fn play(seed: u64) {
             break;
         };
         for (chat, id) in ids(&batch.unwrap()) {
-            let last = seen.get_mut(&chat).unwrap();
+            let last = seen.entry(chat).or_insert(id - 1);
             assert_eq!(id, *last + 1, "seed {seed}: chat {chat}");
             *last = id;
         }
         let state = receiver.boxes.session_state();
         for saved in &state.channels {
-            assert!(saved.pts <= seen[&saved.id], "seed {seed}: {saved:?}");
+            if let Some(last) = seen.get(&saved.id) {
+                assert!(saved.pts <= *last, "seed {seed}: {saved:?}");
+            }
         }
         assert!(state.pts <= seen[&ACCOUNT], "seed {seed}: account");
     }
     assert_eq!(seen, world.lock().unwrap().pts, "seed {seed}: all came");
-    assert!(receiver.held.is_empty(), "seed {seed}");
+    assert!(receiver.held.is_empty() && receiver.fresh.is_empty());
     let asked: BTreeSet<_> = world.lock().unwrap().asked.iter().map(|a| a.0).collect();
     let missed = chats.iter().filter(|(_, saved, newest)| saved < newest);
     assert!(

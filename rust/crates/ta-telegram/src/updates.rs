@@ -246,10 +246,10 @@ const CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 const SLOT_BYTES: usize = 4096;
 const CAPTURE_SLOTS: usize = CAPTURE_BYTES / SLOT_BYTES;
 
-type Source = Arc<std::sync::Mutex<Capture>>;
+pub(crate) type Source = Arc<std::sync::Mutex<Capture>>;
 type Wakes = Arc<Mutex<mpsc::Receiver<Result<Wake>>>>;
 
-struct Capture {
+pub(crate) struct Capture {
     input: mpsc::Receiver<UpdatesLike>,
     output: Option<mpsc::Sender<UpdatesLike>>,
     charges: VecDeque<usize>,
@@ -392,6 +392,13 @@ impl Capture {
         }
         self.check()?;
         Ok(self.sent)
+    }
+
+    // The updates that the listener's receiver has still to get.
+    pub(crate) fn waiting(&mut self) -> usize {
+        // A failure here stops the listener on its own.
+        let _ = self.snapshot();
+        self.charges.len()
     }
 
     // The number of captured updates, once the writer has handled them all.
@@ -1018,10 +1025,11 @@ impl Inbox {
         }
         inbox.finish_seed().await?;
         let capture = inbox.capture.clone();
-        let receiver = while_healthy(&capture, async {
+        let mut receiver = while_healthy(&capture, async {
             create(rx).await.map_err(|_| Error::Store)
         })
         .await?;
+        receiver.source = Some(capture.clone());
         if inbox.store.is_some() && inbox.relay.is_none() {
             inbox.start_relay();
         }

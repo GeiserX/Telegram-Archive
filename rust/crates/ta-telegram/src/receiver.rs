@@ -31,6 +31,7 @@ use crate::{
         functions::updates::{GetChannelDifference, GetDifference, GetState},
         types,
     },
+    updates::Source,
 };
 use grammers_client::{
     InvocationError,
@@ -56,7 +57,8 @@ const USER_CHANNEL_DIFF_LIMIT: i32 = 100;
 /// Live envelopes handed out in a row before the next channel difference, so
 /// that a busy account cannot hold the differences back for good.
 const LIVE_RUN: u32 = 100;
-/// The queue of live updates is empty once it brings nothing for this long.
+/// The count of waiting updates can be one too high. No update for this long
+/// also means that none waits.
 const SETTLE: Duration = Duration::from_millis(200);
 /// Envelopes put aside for channels that wait for their difference. At this
 /// limit the queue is left alone, where the capture counts its bytes.
@@ -124,6 +126,13 @@ pub(crate) struct UpdatesReceiver {
     /// Live updates of channels that wait for their difference. They run
     /// through the normal check of positions after it.
     held: VecDeque<(i64, UpdatesLike)>,
+    /// Updates of channels without a position, from the account's answer. Such
+    /// a channel starts at its first update, and that one can still wait in the
+    /// queue. So these go once `read` has the number that waited before them.
+    fresh: VecDeque<(usize, i64, UpdatesLike)>,
+    read: usize,
+    /// What waits on its way to `updates`.
+    pub(crate) source: Option<Source>,
     /// The channel whose difference ended last.
     ended: Option<i64>,
     live: u32,
@@ -155,6 +164,19 @@ pub(crate) fn channel(update: &Update) -> Option<i64> {
         Some(tl::enums::Peer::Channel(c)) => Some(c.channel_id),
         _ => None,
     }
+}
+
+/// Take the updates of these channels out, each channel in its own envelope.
+fn take(
+    ids: &[i64],
+    updates: &mut Vec<Update>,
+    users: &[User],
+    chats: &[Chat],
+) -> impl Iterator<Item = (i64, UpdatesLike)> {
+    ids.iter().filter_map(move |&id| {
+        let held: Vec<_> = updates.extract_if(.., |u| channel(u) == Some(id)).collect();
+        (!held.is_empty()).then(|| (id, envelope(held, users.to_vec(), chats.to_vec())))
+    })
 }
 
 /// An update older than every position.
@@ -200,6 +222,9 @@ impl UpdatesReceiver {
             boxes,
             updates,
             held: VecDeque::new(),
+            fresh: VecDeque::new(),
+            read: 0,
+            source: None,
             ended: None,
             live: 0,
             account_flood: Flood::default(),
@@ -244,6 +269,14 @@ impl UpdatesReceiver {
                     && holds(&batch)
                 {
                     return Ok(batch);
+                }
+                continue;
+            }
+            if let Some((_, id, updates)) = self.fresh.pop_front_if(|f| f.0 <= self.read) {
+                self.held.push_back((id, updates));
+                // If it waits for its difference by now, the end of that is next.
+                if self.waiting(&[id]).is_empty() {
+                    self.ended = Some(id);
                 }
                 continue;
             }
@@ -294,8 +327,12 @@ impl UpdatesReceiver {
                 }
                 continue;
             }
-            // Whatever is still held may go after the updates that wait.
-            let end = match self.held.front() {
+            // Nothing waits any more, so whatever is still held may go.
+            if let Some((id, _)) = self.held.front() {
+                self.ended = Some(*id);
+                continue;
+            }
+            let end = match self.fresh.front() {
                 Some(_) => Instant::now() + SETTLE,
                 None => deadline.into(),
             };
@@ -305,8 +342,8 @@ impl UpdatesReceiver {
                         return Ok(batch);
                     }
                 }
-                Ok(None) if self.held.is_empty() => return Err(CLOSED),
-                _ => self.ended = self.held.front().map(|(id, _)| *id),
+                Ok(None) if self.fresh.is_empty() => return Err(CLOSED),
+                _ => self.read = self.fresh.back().map_or(self.read, |f| f.0),
             }
         }
     }
@@ -314,9 +351,7 @@ impl UpdatesReceiver {
     /// Save the state in the session. This does not happen on drop.
     pub(crate) async fn sync_update_state(&self) -> Result<(), Failure> {
         // Only the old account position brings back what a new channel holds.
-        let known = self.known();
-        let new = |(id, _): &(i64, _)| known.iter().all(|c| c.id != *id);
-        if self.boxes.is_empty() || self.held.iter().any(new) {
+        if self.boxes.is_empty() || !self.fresh.is_empty() {
             return Ok(());
         }
         self.session
@@ -400,6 +435,7 @@ impl UpdatesReceiver {
 
     /// Process an envelope of the connection.
     fn process(&mut self, updates: UpdatesLike) -> Option<UpdateAndPeers> {
+        self.read += 1;
         let updates = match updates {
             UpdatesLike::Updates(Updates::Updates(mut u)) => {
                 self.set_aside(&mut u.updates, &u.users, &u.chats);
@@ -436,20 +472,8 @@ impl UpdatesReceiver {
                 channels.extend(self.waiting(&ids));
             }
         }
-        self.hold(channels, updates, users, chats);
-    }
-
-    fn hold(&mut self, ids: Vec<i64>, updates: &mut Vec<Update>, users: &[User], chats: &[Chat]) {
-        for id in ids {
-            let (held, rest): (Vec<_>, _) = mem::take(updates)
-                .into_iter()
-                .partition(|update| channel(update) == Some(id));
-            *updates = rest;
-            if !held.is_empty() {
-                let held = envelope(held, users.to_vec(), chats.to_vec());
-                self.held.push_back((id, held));
-            }
-        }
+        let held = take(&channels, updates, users, chats);
+        self.held.extend(held);
     }
 
     async fn difference(
@@ -509,8 +533,14 @@ impl UpdatesReceiver {
                     u.pts = None;
                 }
             }
-            let new = updates.iter().filter_map(channel).collect();
-            self.hold(new, updates, users, chats);
+            let known = self.known();
+            let mut new: Vec<_> = updates.iter().filter_map(channel).collect();
+            new.retain(|id| known.iter().all(|c| c.id != *id));
+            let source = self.source.as_ref();
+            let waiting = source.map_or(0, |s| s.lock().unwrap().waiting());
+            let end = self.read + waiting + self.updates.len();
+            let held = take(&new, updates, users, chats);
+            self.fresh.extend(held.map(|(id, held)| (end, id, held)));
         }
         self.boxes.apply_difference(answer)
     }
