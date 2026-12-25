@@ -56,6 +56,8 @@ const USER_CHANNEL_DIFF_LIMIT: i32 = 100;
 /// Live envelopes handed out in a row before the next channel difference, so
 /// that a busy account cannot hold the differences back for good.
 const LIVE_RUN: u32 = 100;
+/// The queue of live updates is empty once it brings nothing for this long.
+const SETTLE: Duration = Duration::from_millis(200);
 /// Envelopes put aside for channels that wait for their difference. At this
 /// limit the queue is left alone, where the capture counts its bytes.
 const HELD: usize = 1024;
@@ -292,26 +294,29 @@ impl UpdatesReceiver {
                 }
                 continue;
             }
-            // Nothing waits any more, so whatever is still held may go.
-            if let Some((id, _)) = self.held.front() {
-                self.ended = Some(*id);
-                continue;
-            }
-            match timeout_at(deadline.into(), self.updates.recv()).await {
+            // Whatever is still held may go after the updates that wait.
+            let end = match self.held.front() {
+                Some(_) => Instant::now() + SETTLE,
+                None => deadline.into(),
+            };
+            match timeout_at(end, self.updates.recv()).await {
                 Ok(Some(updates)) => {
                     if let Some(batch) = self.process(updates) {
                         return Ok(batch);
                     }
                 }
-                Ok(None) => return Err(CLOSED),
-                Err(_) => {}
+                Ok(None) if self.held.is_empty() => return Err(CLOSED),
+                _ => self.ended = self.held.front().map(|(id, _)| *id),
             }
         }
     }
 
     /// Save the state in the session. This does not happen on drop.
     pub(crate) async fn sync_update_state(&self) -> Result<(), Failure> {
-        if self.boxes.is_empty() {
+        // Only the old account position brings back what a new channel holds.
+        let known = self.known();
+        let new = |(id, _): &(i64, _)| known.iter().all(|c| c.id != *id);
+        if self.boxes.is_empty() || self.held.iter().any(new) {
             return Ok(());
         }
         self.session
@@ -431,7 +436,11 @@ impl UpdatesReceiver {
                 channels.extend(self.waiting(&ids));
             }
         }
-        for id in channels {
+        self.hold(channels, updates, users, chats);
+    }
+
+    fn hold(&mut self, ids: Vec<i64>, updates: &mut Vec<Update>, users: &[User], chats: &[Chat]) {
+        for id in ids {
             let (held, rest): (Vec<_>, _) = mem::take(updates)
                 .into_iter()
                 .partition(|update| channel(update) == Some(id));
@@ -484,22 +493,24 @@ impl UpdatesReceiver {
 
     fn apply_difference(&mut self, mut answer: Difference) -> UpdateAndPeers {
         let updates = match &mut answer {
-            Difference::Difference(d) => Some(&mut d.other_updates),
-            Difference::Slice(d) => Some(&mut d.other_updates),
+            Difference::Difference(d) => Some((&mut d.other_updates, &d.users, &d.chats)),
+            Difference::Slice(d) => Some((&mut d.other_updates, &d.users, &d.chats)),
             Difference::Empty(_) | Difference::TooLong(_) => None,
         };
-        if let Some(updates) = updates {
+        if let Some((updates, users, chats)) = updates {
             // The channel's own difference holds these updates. The library
             // already drops them for a channel that waited before.
             let channels = self.keep_positions(updates);
             updates.retain(|u| channel(u).is_none_or(|id| !channels.contains(&id)));
             // A new channel starts at its first update. That one can still wait
             // behind this answer, and the newest position would skip it.
-            for update in updates {
+            for update in updates.iter_mut() {
                 if let Update::ChannelTooLong(u) = update {
                     u.pts = None;
                 }
             }
+            let new = updates.iter().filter_map(channel).collect();
+            self.hold(new, updates, users, chats);
         }
         self.boxes.apply_difference(answer)
     }

@@ -459,11 +459,20 @@ async fn too_long_starts_at_the_stored_position() {
     assert_eq!(asked(), [(3, 68)]);
 }
 
-/// The account's answer names a new channel, with its newest position, before
-/// the listener reads the message that came during its start.
+/// The account's answer names a new channel, with its newest position and
+/// maybe its newest post, before the listener reads the messages that came
+/// during its start.
 #[tokio::test]
 async fn a_message_of_a_new_channel_during_the_start_comes_once() {
-    for with_hash in [true, false] {
+    for (with_hash, only_notices, pushed) in [
+        (true, true, 2),
+        (false, true, 2),
+        (true, false, 2),
+        (false, false, 2),
+        // The push of the newest post got lost.
+        (true, false, 1),
+        (false, false, 1),
+    ] {
         let (mut receiver, world) = start(&[(ACCOUNT, 5, 5), (1, 10, 10)]).await;
         if with_hash {
             let peer = PeerInfo::Channel {
@@ -475,16 +484,37 @@ async fn a_message_of_a_new_channel_during_the_start_comes_once() {
         }
         {
             let mut world = world.lock().unwrap();
-            world.only_notices = true;
+            world.only_notices = only_notices;
             world.pts.insert(3, 70);
-            let posts = vec![world.post(3), world.post(3)];
-            world.send(posts);
+            let posts = [world.post(3), world.post(3)];
+            for post in posts.into_iter().take(pushed) {
+                world.send(vec![post]);
+            }
         }
-        assert_eq!(drain(&mut receiver, QUIET).await, [(3, 71), (3, 72)]);
+        let case = (with_hash, only_notices, pushed);
+        let all = drain(&mut receiver, QUIET).await;
+        assert_eq!(all, [(3, 71), (3, 72)], "{case:?}");
         assert_eq!(position(&receiver, 3), Some(72));
         // The new channel needs no request, with or without its hash.
         assert_eq!(world.lock().unwrap().asked, [(ACCOUNT, 5), (1, 10)]);
     }
+}
+
+/// The newest post of a new channel waits for the updates before it. A stop in
+/// that time must bring it again.
+#[tokio::test]
+async fn a_waiting_message_of_a_new_channel_holds_the_account_position() {
+    let (mut receiver, world) = start(&[(ACCOUNT, 5, 6)]).await;
+    world.lock().unwrap().pts.insert(3, 70);
+    let mut all = Vec::new();
+    for (posts, account) in [(vec![(ACCOUNT, 6)], 5), (vec![(3, 70)], 6)] {
+        assert_eq!(ids(&receiver.next().await.unwrap()), posts);
+        receiver.sync_update_state().await.unwrap();
+        let state = receiver.session.updates_state().await.unwrap();
+        assert_eq!(state.pts, account);
+        all.extend(state.channels);
+    }
+    assert_eq!(all, [ChannelState { id: 3, pts: 70 }]);
 }
 
 #[tokio::test]

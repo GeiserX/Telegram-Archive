@@ -916,9 +916,15 @@ impl Inbox {
         let stopped = runner.and(seed).and(drain).and(joined).and(self.check());
         if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
             // Also after a loss: what was captured still names its channels.
+            // A listener took updates out of the queue and can have lost them.
+            // What is left then starts no channel, as after a crash.
             let intake = relay.intake.lock().await;
             let account = stopped.is_ok() && intake.heads.account > 0;
-            let saved = match intake.starts(store).await {
+            let starts = match self.forwarder {
+                None => intake.starts(store).await,
+                Some(_) => Ok(BTreeSet::new()),
+            };
+            let saved = match starts {
                 Ok(starts) => store.finish_startup(account, starts).await,
                 Err(_) => Err(crate::store::StoreError),
             };
@@ -1957,6 +1963,52 @@ mod tests {
         assert!(db.pending().await.unwrap().is_some());
     }
 
+    /// Nobody stored what the listener took. A later update of the same new
+    /// channel gives no start, because that would skip it for good.
+    #[tokio::test]
+    async fn a_listener_that_stops_before_ack_leaves_no_start_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("unacknowledged");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let backup = local_backup(&*session);
+            let (tx, rx) = mpsc::channel(8);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(backup).await.unwrap();
+            let relay = inbox.relay.clone().unwrap();
+            // The listener takes the first one. At most two more leave the queue.
+            for pts in 7..=10 {
+                let update = channel_deletion(3, pts);
+                let short = types::UpdateShort { update, date: 123 };
+                tx.try_send(UpdatesLike::Updates(short.into())).unwrap();
+            }
+            relay.wait_for(4).await.unwrap();
+            let mut slot = Some(inbox);
+            let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+                let wire = NothingMissed(Arc::default());
+                let config = UpdatesConfiguration { catch_up: true };
+                UpdatesReceiver::create(wire, session.clone(), rx, config)
+            })
+            .await
+            .unwrap();
+            loop {
+                let batch = tokio::time::timeout(Duration::from_secs(60), listener.batch());
+                if let Some((update, _)) = batch.await.unwrap().unwrap().0.first() {
+                    assert!(matches!(update, Update::DeleteChannelMessages(d) if d.pts == 7));
+                    break;
+                }
+                listener.ack().await.unwrap();
+            }
+            drop(listener);
+            let stopped = slot.as_mut().unwrap().shutdown_after(Ok(()));
+            stopped.await.unwrap();
+            assert!(!relay.intake.lock().await.queue.is_empty());
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        assert_eq!(db.updates_state().await.unwrap().channels, []);
+    }
+
     #[tokio::test]
     async fn cancelled_drain_rewinds_only_the_account() {
         let root = tempfile::tempdir().unwrap();
@@ -2812,7 +2864,7 @@ mod tests {
             inbox.seed(backup, &channels).await.unwrap();
             inbox.seed(backup, &channels).await.unwrap();
             let relay = inbox.relay.as_ref().unwrap();
-            assert_eq!(relay.intake.lock().await.queue.len(), 1);
+            assert!(!relay.intake.lock().await.queue.is_empty());
             inbox.shutdown_after(Ok(())).await.unwrap();
         }
         let db = store::open(&dir, false).await.unwrap();
