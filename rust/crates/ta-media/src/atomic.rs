@@ -100,7 +100,8 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
         Path::new(".")
     } else {
         dir
-    })?
+    })
+    .map_err(|e| ta_files::denied(dir, e))?
     .sync_all()?;
     #[cfg(not(unix))]
     let _ = dir;

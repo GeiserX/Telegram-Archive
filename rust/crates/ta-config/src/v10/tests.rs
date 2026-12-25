@@ -387,24 +387,33 @@ fn an_empty_account_chat_types_inherits_without_a_warning() {
 }
 
 #[test]
-fn oidc_warnings_follow_9x_for_optional_and_unpaired_settings() {
+fn oidc_warnings_need_a_required_setting() {
     let warned = |items: &[(&str, &str)]| {
         let loaded = read(Role::Viewer, items);
         (loaded.report.warnings, loaded.report.errors)
     };
-    let incomplete = "OIDC_* is set but incomplete, single sign-on is OFF; missing: OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI";
-    for key in [
-        "OIDC_ADMIN_USERS",
-        "OIDC_DEFAULT_ACCESS",
-        "OIDC_SCOPES",
-        "OIDC_USERNAME_CLAIM",
-        "OIDC_USER_MAP",
+    // The 9.x Compose file passes every name, empty or with a default.
+    let mut stock = vec![
+        ("OIDC_ISSUER", ""),
+        ("OIDC_CLIENT_ID", ""),
+        ("OIDC_CLIENT_SECRET", ""),
+        ("OIDC_REDIRECT_URI", ""),
+    ];
+    for optional in [
+        ("OIDC_ADMIN_USERS", "example"),
+        ("OIDC_DEFAULT_ACCESS", "none"),
+        ("OIDC_SCOPES", "openid email profile"),
+        ("OIDC_USERNAME_CLAIM", "email"),
+        ("OIDC_USER_MAP", "example"),
     ] {
-        let (warnings, _) = warned(&[(key, "example")]);
-        assert!(
-            warnings.iter().any(|w| w == incomplete),
-            "{key}: {warnings:?}"
-        );
+        stock.push(optional);
+        for items in [&[optional][..], &stock] {
+            let (warnings, _) = warned(items);
+            assert!(
+                !warnings.iter().any(|w| w.contains("OIDC")),
+                "{items:?}: {warnings:?}"
+            );
+        }
     }
     let full = [
         ("OIDC_ISSUER", "https://issuer.example"),

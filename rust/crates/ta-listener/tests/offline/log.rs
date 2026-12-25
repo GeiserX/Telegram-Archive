@@ -262,6 +262,52 @@ async fn a_live_download_without_a_folder_names_the_error_and_no_path() {
     assert!(!lines[0].contains(name), "{lines:?}");
 }
 
+/// The folder that this user cannot write has its name in the line, without
+/// the chat id of a chat folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_download_names_a_folder_it_cannot_write() {
+    use std::os::unix::fs::PermissionsExt;
+    for (locked, inside) in [("", ""), ("_shared", ""), ("7", "a folder in ")] {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+        let (mut l, _p) = setup(&cfg).await;
+        let folder = cfg.media_path.join(locked);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mode = |n| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(n)).unwrap();
+        };
+        mode(0o555);
+        if tempfile::tempdir_in(&folder).is_ok() {
+            eprintln!("skipped: root can write every folder");
+            return;
+        }
+        let log = ta_say::capture();
+        let applied = l
+            .apply(
+                &mut Answer(Some(vec![1, 2, 3])),
+                &batch(vec![new(doc(12345))]),
+            )
+            .await;
+        mode(0o755);
+        applied.unwrap();
+        let mut lines = log.take();
+        lines.retain(|line| line.starts_with("ERROR"));
+        assert_eq!(lines.len(), 1, "{locked}: {lines:?}");
+        let named = if inside.is_empty() {
+            cfg.media_path.join(locked)
+        } else {
+            cfg.media_path.clone()
+        };
+        let start = format!(
+            "ERROR - telegram_archive.listener - Error downloading media: I/O error (PermissionDenied) in {inside}{}. This program runs as UID ",
+            named.display()
+        );
+        let start = start.replace("/. This", ". This");
+        assert!(lines[0].starts_with(&start), "{locked}: {lines:?}");
+    }
+}
+
 /// listener.py:700
 #[tokio::test]
 async fn a_malformed_list_of_followed_groups_is_one_line() {

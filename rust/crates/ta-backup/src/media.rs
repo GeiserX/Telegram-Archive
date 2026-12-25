@@ -315,8 +315,13 @@ fn walk_disk_size(
         .sum()
 }
 
+/// [ta_files::denied] for a file, about the folder that holds it.
+fn denied(file: &Path) -> impl Fn(std::io::Error) -> std::io::Error {
+    move |e| ta_files::denied(file.parent().unwrap_or(file), e)
+}
+
 fn directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
+    fs::create_dir_all(path).map_err(denied(path))?;
     if !path.symlink_metadata()?.is_dir() {
         return Err(Error::Storage);
     }
@@ -328,7 +333,7 @@ fn directory(path: &Path) -> Result<()> {
 /// and its buckets must be real folders, as 9.x confines links into it
 /// (message_utils.py:330-338).
 fn dir_or_link(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
+    fs::create_dir_all(path).map_err(denied(path))?;
     if !path.is_dir() {
         return Err(Error::Storage);
     }
@@ -342,12 +347,12 @@ fn inspect(path: &Path, bases: &[&Path], expected: Option<u64>) -> Result<Option
     let target = match path.canonicalize() {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(denied(path)(e).into()),
     };
     if !bases.iter().any(|base| target.starts_with(base)) || !target.is_file() {
         return Err(Error::Storage);
     }
-    let mut file = fs::File::open(target)?;
+    let mut file = fs::File::open(&target).map_err(denied(&target))?;
     if let Some(n) = expected
         && file.metadata()?.len() != n
     {
@@ -463,7 +468,7 @@ fn complete(old: &Path, verified: &Path) -> Result<()> {
     if old.metadata()?.len() >= size {
         return Err(Error::Storage);
     }
-    ta_media::atomic::replace_prefix(old, verified, size)?;
+    ta_media::atomic::replace_prefix(old, verified, size).map_err(denied(old))?;
     ta_say::say!(
         Info,
         "telegram_backup",
@@ -556,10 +561,12 @@ fn refill(missing: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
 }
 
 fn copy_new(target: &Path, path: &Path) -> Result<()> {
-    let mut tmp = ta_files::builder().tempfile_in(path.parent().ok_or(Error::Storage)?)?;
+    let mut tmp = ta_files::builder()
+        .tempfile_in(path.parent().ok_or(Error::Storage)?)
+        .map_err(denied(path))?;
     std::io::copy(&mut fs::File::open(target)?, &mut tmp)?;
     tmp.as_file().sync_all()?;
-    ta_files::publish(tmp.into_temp_path(), path)?;
+    ta_files::publish(tmp.into_temp_path(), path).map_err(denied(path))?;
     Ok(())
 }
 
@@ -589,7 +596,8 @@ impl Stage {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        Ok(Self(builder.tempdir_in(shared)?))
+        let stage = builder.tempdir_in(shared);
+        Ok(Self(stage.map_err(|e| ta_files::denied(shared, e))?))
     }
 
     fn path(&self) -> PathBuf {
@@ -700,7 +708,7 @@ impl Destination {
                         path = old;
                         adopted = true;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(denied(&old)(e).into()),
                 }
             }
         }
@@ -759,7 +767,8 @@ impl Destination {
             return Ok(None);
         }
         let mut folders = Vec::new();
-        for entry in fs::read_dir(&self.shared)? {
+        let listed = fs::read_dir(&self.shared);
+        for entry in listed.map_err(|e| ta_files::denied(&self.shared, e))? {
             let entry = entry?;
             if entry.file_type()?.is_dir() && entry.file_name().len() == 2 {
                 folders.push(entry.path())
@@ -837,12 +846,15 @@ impl Destination {
             directory(&folder)?;
             let target = folder.join(&self.name);
             // Never replace an unrelated blob in a conflicting archive.
-            if stage.publish(&target).is_err()
+            if let Err(e) = stage.publish(&target)
                 && !matches!(inspect(&target,&[&self.shared],None)?,Some((h,_)) if h==hash)
                 // 9.x fills an empty shared file, for example after a power cut.
                 && complete(&target, &stage.path()).is_err()
             {
-                return Err(Error::Storage);
+                return Err(match e {
+                    Error::Denied(_) => e,
+                    _ => Error::Storage,
+                });
             }
             target
         };
@@ -1007,7 +1019,7 @@ impl Archive {
                     Err(Error::ShortDownload) => continue,
                     // The client has logged the cause.
                     Err(Error::Client) => return Ok(Download::Pending(missing)),
-                    Err(e @ (Error::Storage | Error::Io(_))) => {
+                    Err(e @ (Error::Storage | Error::Io(_) | Error::Denied(_))) => {
                         download_failed(e);
                         return Ok(Download::Pending(missing));
                     }

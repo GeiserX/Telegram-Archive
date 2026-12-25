@@ -1005,6 +1005,48 @@ async fn a_disk_that_refuses_a_retried_file_is_one_line_with_its_kind() {
     }
 }
 
+/// The retry pass and gap fill name the folder that this user cannot write.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_refuses_a_retried_file_is_named_once() {
+    use std::os::unix::fs::PermissionsExt;
+    for (locked, deduplicate, inside) in [("_shared", true, ""), ("7", false, "a folder in ")] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let mut cfg = config(&dir);
+        cfg.deduplicate_media = deduplicate;
+        let folder = Path::new(&cfg.media_path).join(locked);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mode = |n| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(n)).unwrap();
+        };
+        mode(0o555);
+        let probe = folder.join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            std::fs::remove_file(probe).unwrap();
+            eprintln!("skipped: root can write every folder");
+            return;
+        }
+        let source = Fake(document(41, 3), Action::Unexpected);
+        let log = ta_say::capture();
+        let drained = pass(&db, &cfg).drain(&source, 1).await;
+        mode(0o755);
+        assert_eq!(drained.unwrap().failed, 1);
+        let said = log.take();
+        assert_eq!(said.len(), 2, "{said:?}");
+        let named = if inside.is_empty() {
+            folder
+        } else {
+            cfg.media_path.clone()
+        };
+        let start = format!(
+            "I/O error (PermissionDenied) in {inside}{}. This program runs as UID ",
+            named.display()
+        );
+        assert!(said[1].starts_with(&failed(&start)), "{said:?}");
+    }
+}
+
 /// A look that fails only leaves the warning out.
 #[tokio::test]
 async fn a_failed_look_for_the_kept_version_is_silent() {

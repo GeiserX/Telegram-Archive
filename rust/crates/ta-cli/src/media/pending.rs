@@ -945,6 +945,7 @@ impl Pass<'_> {
                     Ok(file)
                 }
                 Err(download::DownloadError::Io(kind)) => Err(Error::File(kind.into())),
+                Err(download::DownloadError::Denied(e)) => Err(Error::File(e.into())),
                 _ => Err(Error::Size),
             }
         });
@@ -1257,7 +1258,8 @@ impl Pass<'_> {
                             | ArchiveError::Refused(_)
                             | ArchiveError::Locked
                             | ArchiveError::Storage
-                            | ArchiveError::Io(_)),
+                            | ArchiveError::Io(_)
+                            | ArchiveError::Denied(_)),
                         )) = done
                         {
                             ta_say::say!(

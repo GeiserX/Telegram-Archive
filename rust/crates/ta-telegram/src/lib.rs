@@ -139,10 +139,14 @@ fn known(name: &str) -> String {
 }
 
 impl Error {
-    /// The error for a log line: no path, and no text that names a peer.
+    /// The error for a log line: no text that names a peer, and no path but a
+    /// media folder that refused access.
     pub fn describe(&self) -> String {
         match self {
-            Self::File(e) => format!("I/O error ({:?})", e.kind()),
+            Self::File(e) => ta_files::Denied::of(e).map_or_else(
+                || format!("I/O error ({:?})", e.kind()),
+                |denied| denied.to_string(),
+            ),
             Self::StoreHeld(_) => "the session file is in use".into(),
             Self::SessionCandidate { source, .. } => source.describe(),
             Self::StoreUnusable { cause, .. } => format!("cannot use the account store: {cause}"),

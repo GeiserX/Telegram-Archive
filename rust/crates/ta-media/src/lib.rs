@@ -2,6 +2,7 @@
 //! a worker thread. The caller owns database access, pagination and transactions.
 
 use std::path::PathBuf;
+pub use ta_files::{Denied, denied};
 
 /// A storage ID is unique only within its account.
 #[derive(Clone, Debug, Eq, PartialEq)]

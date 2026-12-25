@@ -139,6 +139,7 @@ services:
     # depends_on:
     #   postgres:
     #     condition: service_healthy
+    # Only with the secrets block at the end of this file
     # secrets: [tg_api_hash, pg_password]
     # Optional: Resource limits
     # deploy:
@@ -237,6 +238,7 @@ services:
     # depends_on:
     #   postgres:
     #     condition: service_healthy
+    # Only with the secrets block at the end of this file
     # secrets: [pg_password, viewer_password]
 
   # Example: Restricted Channel Viewer (optional)

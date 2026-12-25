@@ -43,11 +43,18 @@ pg_ctl -D "$socket/pg" -m fast -w stop
 # the check read this marker and the warning is not a missing one.
 printf '{"kind":"postgres","host":"%s","port":5432,"database":"stamps","schema":"public","revision":"044"}\n' "$socket" >archive/.telegram-archive-database.json
 cp archive/.telegram-archive-database.json marker
-# Offline, the viewer cannot read the PostgreSQL schema, so a marker of this
-# database stays unverified: a warning, never a mismatch. --strict would fail.
+# Offline, the viewer cannot read the PostgreSQL schema. A marker that agrees
+# in everything else is one notice, never a warning or a mismatch.
+matches='notice: The PostgreSQL host, port, database and schema revision match those the backup recorded. This check does not connect to PostgreSQL.'
 query viewer config check >out 2>&1
-grep -F 'could not be verified' out
-if grep -F 'locations or revisions differ' out; then exit 1; fi
+test "$(grep -cFx "$matches" out)" = 1
+if grep -E 'could not be verified|locations or revisions differ' out; then exit 1; fi
+# Without the marker the warning stays, and nothing says that they match.
+rm archive/.telegram-archive-database.json
+query viewer config check >out 2>&1
+grep -F 'could not be verified. Check the archive mount and start the backup first.' out
+if grep -F "$matches" out; then exit 1; fi
+cp marker archive/.telegram-archive-database.json
 # Only the configured database name changes: the same marker now mismatches.
 if db=other query viewer config check --strict >out 2>&1;then exit 1; fi
 grep -F 'locations or revisions differ' out

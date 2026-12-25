@@ -495,12 +495,9 @@ impl Report {
             let set = |key: &str| self.values.get(key).is_some_and(|v| !v.trim().is_empty());
             let missing: Vec<&str> = oidc.into_iter().filter(|key| !set(key)).collect();
             // As in 9.x, an incomplete OIDC setup leaves SSO off and password login on.
-            if !missing.is_empty()
-                && self
-                    .values
-                    .iter()
-                    .any(|(k, v)| k.starts_with("OIDC_") && !v.trim().is_empty())
-            {
+            // The 9.x Compose file always sets some optional ones, so those alone
+            // are no attempt to use SSO.
+            if (1..oidc.len()).contains(&missing.len()) {
                 self.warnings.push(format!(
                     "OIDC_* is set but incomplete, single sign-on is OFF; missing: {}",
                     missing.join(", ")

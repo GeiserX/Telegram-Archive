@@ -62,6 +62,9 @@ pub enum Error {
     /// Only the kind: the text of the system can hold a path.
     #[error("I/O error ({0:?})")]
     Io(std::io::ErrorKind),
+    /// The folder that refused access, without a file name or a chat.
+    #[error(transparent)]
+    Denied(ta_files::Denied),
     #[error("incomplete document")]
     ShortDownload,
     /// The client keeps the cause. For a file it has logged it.
@@ -106,12 +109,12 @@ impl From<sqlx::Error> for Error {
 }
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Self::Io(e.kind())
+        ta_files::Denied::of(&e).map_or(Self::Io(e.kind()), Self::Denied)
     }
 }
 
 /// 9.16.2's line for a file that was not downloaded (telegram_backup.py:5707).
-/// The cause holds no path and no name.
+/// The cause holds no name, and no path but a folder that refused access.
 pub fn download_failed(cause: impl std::fmt::Display) {
     ta_say::say!(Error, "telegram_backup", "Error downloading media: {cause}");
 }
