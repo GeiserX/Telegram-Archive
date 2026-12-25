@@ -2,12 +2,12 @@
 
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 ACCESS = ROOT / "docs" / "viewer" / "access.md"
 EXPOSING = ROOT / "docs" / "viewer" / "exposing.md"
 LIVE_UPDATES = ROOT / "docs" / "viewer" / "live-updates.md"
 CHANGELOG = ROOT / "docs" / "CHANGELOG.md"
-TEMPLATE = ROOT / "telegram_archive" / "web" / "templates" / "index.html"
+TEMPLATE = ROOT / "web" / "templates" / "index.html"
 USING = ROOT / "docs" / "viewer" / "using-the-viewer.md"
 API = ROOT / "docs" / "reference" / "api.md"
 UPGRADING = ROOT / "docs" / "operations" / "upgrading.md"

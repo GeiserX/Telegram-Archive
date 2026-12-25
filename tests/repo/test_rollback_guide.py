@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-GUIDE = Path(__file__).resolve().parents[1] / "docs/operations/upgrading.md"
+GUIDE = Path(__file__).resolve().parents[2] / "docs/operations/upgrading.md"
 HELPER = "prepare_viewer_rollback.py"
 
 

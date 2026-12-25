@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 UPGRADING = ROOT / "docs" / "operations" / "upgrading.md"
 TROUBLESHOOTING = ROOT / "docs" / "operations" / "troubleshooting.md"
 CHOOSING_CHATS = ROOT / "docs" / "configuration" / "choosing-chats.md"

@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 HELPER = "scripts/prepare_viewer_rollback.py"
 WRAPPER = "scripts/rollback-viewer.sh"
 HELPER_FLOOR = (3, 8)

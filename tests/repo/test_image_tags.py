@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 CHECK = ROOT / ".github" / "scripts" / "check_manifest_arches.py"
 ALIASES = ROOT / ".github" / "scripts" / "release_aliases.py"

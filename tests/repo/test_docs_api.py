@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 API = ROOT / "docs" / "reference" / "api.md"
 UPGRADING = ROOT / "docs" / "operations" / "upgrading.md"
 CHANGELOG = ROOT / "docs" / "CHANGELOG.md"

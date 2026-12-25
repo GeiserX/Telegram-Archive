@@ -5,7 +5,7 @@ import re
 import tomllib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PRODUCT = "Archive-TG"
 REPOSITORY = "GeiserX/Archive-TG"
 SITE = "https://geiserx.github.io/Archive-TG/"
@@ -34,7 +34,7 @@ def test_documentation_publishing_and_package_links_agree():
 
 
 def test_installed_viewer_keeps_identity_and_uses_new_label_in_every_locale():
-    web = Path("telegram_archive/web")
+    web = Path("web")
     manifest = json.loads(read(web / "static/manifest.json"))
     assert manifest["id"] == manifest["scope"] == manifest["start_url"] == "/"
     assert manifest["name"] == manifest["short_name"] == PRODUCT

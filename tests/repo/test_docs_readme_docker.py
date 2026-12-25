@@ -4,7 +4,7 @@ import re
 import subprocess
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 README = ROOT / "README.md"
 DOCKER_DOC = ROOT / "docs" / "getting-started" / "docker.md"
 UPGRADING_DOC = ROOT / "docs" / "operations" / "upgrading.md"
@@ -45,7 +45,7 @@ def test_docker_removal_section_covers_data_env_and_images():
 def test_no_text_names_an_image_that_does_not_exist():
     """The program is archive-tg, but no image has that name."""
     wrong = re.compile(r"(?:drumsergio/)archive-tg|archive-tg(?:-viewer)?`? image|archive-tg(?:-viewer)", re.IGNORECASE)
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     files = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True, text=True).stdout
     found = []
     for name in filter(None, files.split("\0")):

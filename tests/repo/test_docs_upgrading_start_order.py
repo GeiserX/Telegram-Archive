@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-UPGRADING = Path(__file__).resolve().parent.parent / "docs" / "operations" / "upgrading.md"
+UPGRADING = Path(__file__).resolve().parents[2] / "docs" / "operations" / "upgrading.md"
 
 
 def _start_capture_section() -> str:

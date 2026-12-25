@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "docs" / "getting-started" / "first-backup.md"
 CRATES = ("ta-backup", "ta-capture", "ta-cli", "ta-command", "ta-config", "ta-db", "ta-schedule", "ta-telegram")
 LINE = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d - telegram_archive\.[a-z_.]+ - (?:INFO|WARNING|ERROR) - (.+)")
