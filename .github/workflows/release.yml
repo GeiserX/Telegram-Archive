@@ -27,11 +27,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
       - name: Require a matching version and a link to the upgrade steps
-        run: python3 rust/packaging/release_notes.py "$GITHUB_REF_NAME" "$RUNNER_TEMP/notes.md"
+        run: python rust/packaging/release_notes.py "$GITHUB_REF_NAME" "$RUNNER_TEMP/notes.md"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      # The programs come from the wheels that this run built and tested.
+      - name: Pack the programs with their checksums
+        run: |
+          python rust/packaging/release_archives.py build "$GITHUB_REF_NAME" dist/*.whl --out archives
+          python rust/packaging/release_archives.py smoke archives/*-linux-amd64.tar.gz
+          cd archives && sha256sum --check checksums.txt
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           body_path: ${{ runner.temp }}/notes.md
+          files: archives/*
+          fail_on_unmatched_files: true
           draft: false
           prerelease: ${{ contains(github.ref_name, '-rc.') }}
 
