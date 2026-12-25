@@ -146,11 +146,13 @@ You can move an archive that already runs 10.0, and an archive on 9.14.2 or late
     docker compose stop telegram-backup telegram-viewer
     ```
 
-2. Find your SQLite file. The steps below use the default, `./data/backups/telegram_backup.db` on the host. Your file is somewhere else if `.env` or the Compose file sets `DATABASE_PATH`, `DATABASE_DIR`, `DB_PATH` or `BACKUP_PATH`. On 10.0, this command lists the settings that you changed:
+2. Find your SQLite file. The steps below use the default, `./data/backups/telegram_backup.db` on the host. Your file is somewhere else if `.env` or the Compose file sets `DATABASE_URL`, `DATABASE_PATH`, `DATABASE_DIR`, `DB_PATH` or `BACKUP_PATH`. On 10.0, this command lists the settings that you changed:
 
     ```bash
     docker compose run --rm --no-deps telegram-backup config show
     ```
+
+    It shows `DATABASE_URL` only as `<set>`. That setting wins over the others, so read its path in `.env` or the Compose file.
 
     If the file is somewhere else, use its folder and its name in steps 3 and 6. With the wrong path, the mover copies an old or empty file and still reports success.
 
@@ -158,7 +160,7 @@ You can move an archive that already runs 10.0, and an archive on 9.14.2 or late
 
     On 10.0, a `-wal` file that still holds data after a clean stop is normal. It holds your newest changes. Never delete it, and keep the three files in one folder. The mover reads all of them.
 
-4. Turn on PostgreSQL as in [PostgreSQL with the stock compose file](#postgresql-with-the-stock-compose-file), steps 1 to 4: uncomment the service, the volume and `depends_on`, and set `DB_TYPE=postgresql`, `POSTGRES_HOST`, `POSTGRES_DB` and `POSTGRES_PASSWORD` in `.env`. Then start only the database. It must be empty.
+4. Turn on PostgreSQL as in [PostgreSQL with the stock compose file](#postgresql-with-the-stock-compose-file), steps 1 to 4: uncomment the service, the volume and `depends_on`, and set `DB_TYPE=postgresql`, `POSTGRES_HOST`, `POSTGRES_DB` and `POSTGRES_PASSWORD` in `.env`. Remove `DATABASE_URL` if it is set, because it wins over `DB_TYPE`. Then start only the database. It must be empty.
 
     ```bash
     docker compose up -d --wait postgres
@@ -209,7 +211,7 @@ Search differs in one point: PostgreSQL does not ignore accents. See [Search](#s
 
 ### Go back to SQLite { #back-to-sqlite }
 
-The SQLite file in `data/backups` stays complete up to the moment of the move. To go back, stop both containers, set `DB_TYPE=sqlite` in `.env` and remove any `DATABASE_URL`. Comment out `depends_on` and the `postgres` service again. Then start the backup first and the viewer after it. Do not remove the `postgres_data` volume until you are sure that you do not need it.
+The SQLite file in `data/backups` stays complete up to the moment of the move. To go back, stop both containers, set `DB_TYPE=sqlite` in `.env` and remove any `DATABASE_URL`. If a `DATABASE_URL` named your SQLite file before the move, put it back instead. Comment out `depends_on` and the `postgres` service again. Then start the backup first and the viewer after it. Do not remove the `postgres_data` volume until you are sure that you do not need it.
 
 Messages, viewer accounts and other changes saved after the move stay in PostgreSQL. No tool copies them back. Viewer accounts, share links and sessions are again as they were at the move. A share link that you revoked later, or an account that you deleted later, works again. Revoke or delete it again as soon as the viewer runs, and use "End every session" in the admin settings. The next backup fetches those messages from Telegram again if they still exist there.
 
