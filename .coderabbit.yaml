@@ -23,7 +23,7 @@ reviews:
     - "!rust/crates/ta-viewer/api/vendor/**/*.css"
     - "!rust/crates/ta-viewer/api/vendor/**/*.map"
   path_instructions:
-    - path: "telegram_archive/**"
+    - path: "rust/crates/**"
       instructions: |
         Check for proper async/await usage and connection cleanup.
         Verify Telegram API calls handle rate limits and session expiry.
@@ -63,5 +63,4 @@ knowledge_base:
   code_guidelines:
     enabled: true
     filePatterns:
-      - "CLAUDE.md"
       - "CLAUDE.md"

@@ -413,7 +413,7 @@ In 8.17.0 the code moved from the `src` package to `telegram_archive`.
 - Images up to and including 8.16.1 only know `src`. On those, use `python -m src`.
 - The PyPI package has no `src`. Use `telegram-archive` or `python -m telegram_archive`.
 - The wallpaper mount path is now `/app/telegram_archive/web/static/<file>`. The old path, `/app/src/web/static/<file>`, still works.
-- From a checkout of the repository, run Alembic with `alembic -c telegram_archive/alembic.ini`. Inside the backup container a bare `alembic` still works.
+- From a 9.x checkout of the repository, run Alembic with `alembic -c telegram_archive/alembic.ini`. 10.x has no Alembic files: use `archive-tg migrate`. Inside the backup container, `alembic current` and `alembic upgrade head` still work.
 
 The stock `docker-compose.yml`, `init_auth.sh` and `init_auth.bat` use the new name.
 

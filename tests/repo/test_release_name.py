@@ -30,7 +30,9 @@ def test_documentation_publishing_and_package_links_agree():
     package = tomllib.loads(read("pyproject.toml"))["project"]
     assert package["name"] == "telegram-archive"
     assert package["urls"]["Repository"] == docs["repo_url"]
-    assert package["scripts"]["archive-tg"] == package["scripts"]["telegram-archive"]
+    # Both commands start the same program. test_wheel.py checks the built wheel.
+    commands = re.findall(r"(archive-tg|telegram-archive) = ([\w.:]+)", read("rust/packaging/wheel.py"))
+    assert dict(commands) == dict.fromkeys(["archive-tg", "telegram-archive"], "telegram_archive._binary:main")
 
 
 def test_installed_viewer_keeps_identity_and_uses_new_label_in_every_locale():
