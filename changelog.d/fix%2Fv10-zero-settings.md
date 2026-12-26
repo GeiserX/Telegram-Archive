@@ -1,1 +1,0 @@
-- Three settings with a value of zero or less work as in 9.x again. `AUTH_SESSION_DAYS=0` no longer locks out a viewer with anonymous or proxy access, `BATCH_SIZE` of zero or less no longer stops each backup, and a negative `MEDIA_MAX_FILENAME_BYTES` no longer stops an import.

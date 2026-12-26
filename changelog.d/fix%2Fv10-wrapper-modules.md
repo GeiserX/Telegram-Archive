@@ -1,1 +1,0 @@
-- Restore the standalone listener and configuration self-check in the backup image for `python -m telegram_archive.listener` and `python -m telegram_archive.config`.

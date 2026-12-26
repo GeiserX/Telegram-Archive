@@ -1,1 +1,0 @@
-- `DB_ECHO=true` logs the SQL statements again, as in 9.x. The setting had no effect in 10.0. The lines never hold the values, such as message texts. `LOG_LEVEL=CRITICAL` hides them.

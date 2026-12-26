@@ -1,1 +1,0 @@
-- Stock Compose viewers ignore desktop commands and transcription callback secrets in a legacy .env file. Enable signed callbacks explicitly in the main viewer's environment block.

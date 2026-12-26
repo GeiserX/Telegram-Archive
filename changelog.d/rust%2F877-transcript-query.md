@@ -1,1 +1,0 @@
-- Speed up chat pages with media on SQLite by splitting the page transcript lookup into indexed direct and twin queries instead of joining `media_transcripts` with an `OR` condition.

@@ -1,1 +1,0 @@
-- Document how we will check existing archives, backups and the viewer before switching to Rust.

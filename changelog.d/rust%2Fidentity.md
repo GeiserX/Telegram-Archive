@@ -1,1 +1,0 @@
-- Handle viewer sign-in, administrator actions and scoped share links.

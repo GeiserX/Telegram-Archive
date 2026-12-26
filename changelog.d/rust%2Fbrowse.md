@@ -1,1 +1,0 @@
-- Read chat lists, messages, versions and search results within viewer grants.

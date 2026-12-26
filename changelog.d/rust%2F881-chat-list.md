@@ -1,1 +1,0 @@
-- Speed up the chat list on large SQLite archives. The last-message date reads the chat's newest rows first, so a chat with one account, or a current copy of a shared chat, stops at once. Only a stale copy reads its own index entries, never the rows of other accounts. The preview stops at the newest kept row instead of sorting a whole chat.

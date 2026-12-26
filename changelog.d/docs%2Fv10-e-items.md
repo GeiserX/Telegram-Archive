@@ -1,1 +1,0 @@
-- Explain which settings changed in 10.0 and how to keep the 9.x chat selection, database and notification preferences.

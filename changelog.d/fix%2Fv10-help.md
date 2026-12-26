@@ -1,1 +1,0 @@
-- The top-level help now shows how to reuse a 9.x session and run Archive-TG in Docker with separate environment files for settings and Telegram credentials.

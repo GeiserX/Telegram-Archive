@@ -1,1 +1,0 @@
-- A user object that Telegram marks as partial no longer empties a stored last name, username or phone, in the user's row and in the row of the private chat. The backup, gap-fill, the live listener and the import now follow one rule: a partial object only fills empty fields, and a full one still clears a name or username that the person removed (#1037).

@@ -1,1 +1,0 @@
-- An empty reaction list on a backup page leaves no observation key when the message has no reactions and no key, as in 9.x.

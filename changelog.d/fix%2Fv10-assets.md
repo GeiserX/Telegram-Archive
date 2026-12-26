@@ -1,1 +1,0 @@
-- The viewer can serve its home page and static files when you build the image from a checkout with restrictive file permissions.

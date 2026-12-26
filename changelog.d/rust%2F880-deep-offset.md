@@ -1,1 +1,0 @@
-- Speed up deep `offset` pages of `/api/chats/{ref}/messages` on SQLite: only message ids go through the sort, and the full rows are read for the page alone.

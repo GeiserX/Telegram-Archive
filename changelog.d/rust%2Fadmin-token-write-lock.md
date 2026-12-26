@@ -1,1 +1,0 @@
-- On SQLite, updating or deleting an admin token no longer fails with a busy error when another write lands at the same moment. The change now waits for the write lock, as logout and share revocation do.

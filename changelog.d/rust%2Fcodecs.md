@@ -1,1 +1,0 @@
-- Keep Telegram message conversion and account storage separate from the running Python backup.
