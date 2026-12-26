@@ -1,1 +1,0 @@
-- 10.0 runs the native program in both images and in the wheel. See the upgrade guide before you move a 9.x archive.

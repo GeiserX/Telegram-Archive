@@ -11,7 +11,8 @@ on:
       - 'Dockerfile'
       - 'rust/**'
       - 'pyproject.toml'
-      - 'telegram_archive/web/**'
+      - 'web/**'
+      - '!web/tests/**'
   workflow_dispatch:
     inputs:
       version:

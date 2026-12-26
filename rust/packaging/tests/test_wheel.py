@@ -47,13 +47,13 @@ def host_target():
 
 def fake_repo(root, version=VERSION):
     root = Path(root)
-    (root / "telegram_archive" / "web" / "templates").mkdir(parents=True)
-    (root / "telegram_archive" / "web" / "static" / "i18n").mkdir(parents=True)
-    (root / "telegram_archive" / "web" / "templates" / "index.html").write_text("<html><body>viewer</body></html>\n")
-    (root / "telegram_archive" / "web" / "static" / "app.js").write_text("console.log('synthetic');\n")
-    (root / "telegram_archive" / "web" / "static" / "i18n" / "en.json").write_text("{}\n")
-    (root / "telegram_archive" / "web" / "static" / ".hidden").write_text("skip me\n")
-    (root / "telegram_archive" / "web" / "main.py").write_text("# reference viewer, never shipped\n")
+    (root / "web" / "templates").mkdir(parents=True)
+    (root / "web" / "static" / "i18n").mkdir(parents=True)
+    (root / "web" / "templates" / "index.html").write_text("<html><body>viewer</body></html>\n")
+    (root / "web" / "static" / "app.js").write_text("console.log('synthetic');\n")
+    (root / "web" / "static" / "i18n" / "en.json").write_text("{}\n")
+    (root / "web" / "static" / ".hidden").write_text("skip me\n")
+    (root / "web" / "main.py").write_text("# reference viewer, never shipped\n")
     (root / "README.md").write_text("# Synthetic\n\nA synthetic readme.\n")
     (root / "LICENSE").write_text("GNU GENERAL PUBLIC LICENSE (synthetic copy)\n")
     (root / "pyproject.toml").write_text(
@@ -221,7 +221,7 @@ class BuildAndCheck(Fixture):
 
     def test_assets_must_match_release_source(self):
         wheel = self.build()
-        (self.repo / "telegram_archive/web/static/app.js").write_text("different")
+        (self.repo / "web/static/app.js").write_text("different")
         with self.assertRaisesRegex(W.PackagingError, "differs from the release source"):
             W.check(wheel, self.repo, unchecked=True)
 
@@ -241,7 +241,7 @@ class BuildAndCheck(Fixture):
             W.check_wrapper(wrapper, self.repo)
 
     def test_binary_assets_keep_their_bytes(self):
-        static = self.repo / "telegram_archive/web/static"
+        static = self.repo / "web/static"
         assets = {"icon.png": b"\x89PNG\r\n\x1a\n", "nul.bin": b"a\r\n\0"}
         for name, data in assets.items():
             (static / name).write_bytes(data)

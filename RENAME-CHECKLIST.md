@@ -22,18 +22,13 @@
   condition holds (today row 14: the Windows wheel job, until #806 lands).
   Every other status passes, such as `carried`, `same as 9.14.2` and
   `not applicable`.
-- [ ] **Lead** checks that the pending ledger rows are fixed on the release
-  head: row 31 (the `CHECKPOINT_INTERVAL` port) and row 63 (users keep a
-  removed username, last name or phone). Each one blocks the release.
-- [ ] **Lead** checks, once `rust/v10-switch` and `rust/batch-5-next` have
-  joined, that the upgrading link from #790 resolves. It points to the
-  `upgrading-to-100` anchor on the upgrade page from #798, which lands in #821.
-  #790 reaches `rust/batch-5-next` only after #821 reaches `rust/v10-switch`,
-  so the link works only after the two branches join.
+- [ ] **Lead** verifies the fixes for ledger rows 31 (`CHECKPOINT_INTERVAL`)
+  and 63 (removed profile fields) on the release commit. Both must pass.
+- [ ] **Lead** checks that the [10.0 upgrade link](docs/operations/upgrading.md#upgrading-to-100)
+  resolves on the published site.
 - [ ] **Lead** checks that step 5 of the 10.0 upgrade guide explains an empty
-  session `-wal`. The TA_TEST_PYTHON follow-up PR adds that entry. If that PR
-  misses the release, add the entry to the guide before the tag. It says: if
-  the first start refuses because a `-wal` file is next to the 9.x session,
+  session `-wal`. Add the entry before tagging if it is missing.
+  If the first start refuses because a `-wal` file is next to the 9.x session,
   stop 9.x. Never remove a `-wal` file that is not empty. Remove the `-wal`
   and `-shm` files only when `lsof <SESSION_NAME>.session` prints nothing and
   the `-wal` file is 0 bytes.
@@ -141,18 +136,18 @@ tag runs the script from its own commit, so the 9.x line and the 10.x line each
 need the right value.
 
 - [ ] **Lead** adds the script with `LATEST_MAJOR = 9` and its tests to the
-  branch of the 9.x line before the first 9.x release after `v10.0.0`. The
+  `release/9.x` branch before the first 9.x release after `v10.0.0`. The
   script in 9.16.2 gives `latest` only to the highest release of all, so a
   9.x fix would not get it.
 
 When 10.0 is stable, complete these steps in order.
 
-- [ ] **Lead** sets `LATEST_MAJOR = 10` on the branch of the 9.x line first.
+- [ ] **Lead** sets `LATEST_MAJOR = 10` on `release/9.x` first.
   Otherwise the next 9.x fix takes `latest` back. The tests that came with the
   script expect 9, so update that branch's `tests/test_image_tags.py` in the
   same change.
 - [ ] **Lead** sets `LATEST_MAJOR = 10` on `main` and updates
-  `tests/test_image_tags.py`. In the same change, correct the `latest` texts in
+  `tests/repo/test_image_tags.py`. In the same change, correct the `latest` texts in
   `docs/operations/upgrading.md` and `docs/getting-started/unraid.md`.
   This merge moves no published tag. The `promote` job runs only for a pushed
   release tag, and the next stable 10.x release then gets `latest` by itself.

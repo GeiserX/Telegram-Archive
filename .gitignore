@@ -43,10 +43,15 @@ wheels/
 .installed.cfg
 *.egg
 
+# Test coverage
+.coverage
+.coverage.*
+
 # Virtual environments
 venv/
 .venv
 .venv/
+.venv-docs/
 ENV/
 env/
 

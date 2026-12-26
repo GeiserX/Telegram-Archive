@@ -269,7 +269,7 @@ The backup checks the id sequences of all tables each time it migrates the datab
 
 The database user needs `SELECT` and `UPDATE` on the sequences and `UPDATE` on the tables. The user that created the tables has all of these. If a right is missing, or if another program uses a table for more than 10 seconds, the start continues. A warning then names the tables and the cause. A table with an id above 2,000,000,000 also gets a warning: its sequence ignores that id, because it ends at 2,147,483,647.
 
-To fix `reactions` by hand, run this statement, which is also in `scripts/fix_reactions_sequence.sql`:
+To fix `reactions` by hand, run this statement, which is also in [`fix_reactions_sequence.sql`](https://github.com/GeiserX/Archive-TG/blob/v9.16.2/scripts/fix_reactions_sequence.sql) of 9.x:
 
 ```bash
 docker exec telegram-postgres psql -U telegram -d telegram_backup \

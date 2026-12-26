@@ -1,208 +1,133 @@
 # Contributing to Archive-TG
 
-Thank you for considering contributing to Archive-TG!
+Send a pull request from your fork to `main` for v10. The 9.x line lives on
+`release/9.x` and gets critical and security fixes only. Contributions use the [GPL-3.0-or-later license](LICENSE).
 
-## Quick Start
+## Quick start
 
-1. Fork the repository
-2. Clone your fork. Use your fork's own URL and folder name: a fork made before the rename may still be called `Telegram-Archive`.
+Install the newest stable Rust with Cargo, rustfmt and Clippy. You also need a C toolchain
+and CMake. Install FFmpeg for playable demo media. From your fork, run these
+commands in a clean shell without archive or database settings.
 
-   ```bash
-   git clone https://github.com/YOUR_USERNAME/Archive-TG.git
-   cd Archive-TG
-   ```
-
-The 10.x program is written in Rust, in `rust/`. The Python code in
-`telegram_archive/` is the 9.x program. On `main` it stays as the reference for
-the comparison tests, and `telegram_archive/web/` holds the web interface that
-both versions serve. The [development page](docs/development.md) has the full
-instructions, and says how to run a demo archive from a checkout.
-
-### Rust: the 10.x program
-
-Install the newest stable Rust with `clippy` and `rustfmt`, CMake, a C compiler
-and FFmpeg. CI also uses the newest stable Rust.
-
-```bash
+```sh
+git clone https://github.com/YOUR_USERNAME/Archive-TG.git
+cd Archive-TG
+git switch -c fix/viewer-search
 cd rust
-cargo build --locked --bin telegram-archive
+cargo build --locked --bin telegram-archive --bin generate-dummy-db
+cd ..
+```
+
+### Try the viewer without a Telegram account
+
+Run from the repository root without a local `.env`. Use anonymous access
+only for this disposable archive on loopback.
+
+```sh
+work=$(mktemp -d)
+rust/target/debug/generate-dummy-db --data-dir "$work/sample"
+BACKUP_PATH="$work/sample/backups" ALLOW_ANONYMOUS_VIEWER=true \
+  VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000 rust/target/debug/telegram-archive viewer
+```
+
+Open <http://127.0.0.1:8000/>. Stop the viewer with Ctrl+C.
+
+### Run a backup
+
+Create `$HOME/archive-tg-dev` as a private directory outside the checkout.
+Put `TELEGRAM_API_ID`,
+`TELEGRAM_API_HASH` and `TELEGRAM_PHONE` in a private `backup.env` there.
+Keep the credentials and session files out of Git. Review the
+[chat selection](docs/configuration/choosing-chats.md) before capture.
+
+```sh
+data="$HOME/archive-tg-dev"
+cli=rust/target/debug/telegram-archive
+"$cli" --env-file "$data/backup.env" --data-dir "$data" config check
+"$cli" --env-file "$data/backup.env" --data-dir "$data" migrate
+"$cli" --env-file "$data/backup.env" --data-dir "$data" auth
+"$cli" --env-file "$data/backup.env" --data-dir "$data" backup
+```
+
+To browse that backup, set `VIEWER_USERNAME` and `VIEWER_PASSWORD` in a
+separate `viewer.env` in the same directory. Give the viewer no Telegram secrets.
+
+```sh
+BACKUP_PATH="$data/backups" VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000 \
+  "$cli" --env-file "$data/viewer.env" viewer
+```
+
+## Project structure
+
+- `rust/crates/ta-cli` runs commands. `ta-config` reads settings.
+- `ta-telegram` handles sessions. `ta-capture` reads history. `ta-listener`
+  handles live updates. `ta-backup` writes archive data. `ta-db` owns the schema.
+- `ta-viewer` and `ta-viewer-*` serve the API and the page in
+  `web/templates/index.html` and `web/static/`.
+- `rust/parity/` checks search, upgrades and the browser demo.
+  `rust/packaging/` builds wheels and release archives.
+
+## Tests and lint
+
+Add a regression test for each fix. Use synthetic data. Run Rust checks
+from `rust/` and the Python checks from the repository root.
+Install [uv](https://docs.astral.sh/uv/) and Node.js 24 for the latter.
+
+```sh
+cd rust
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast
 cd ..
+uvx ruff@0.17.8 check .
+uvx ruff@0.17.8 format --check .
+uv run --no-project --python 3.14 --with pytest==9.2.0 --with httpx==0.29.0 --with websockets==16.1.1 \
+  python -m pytest -q -rs --confcutdir=tests/repo web/tests tests/repo \
+  rust/parity/upgrade/test_answers.py rust/parity/upgrade/test_images.py
+uv run --no-project --python 3.14 python -m unittest -v rust.parity.upgrade.test_compose
 ```
 
-### Python: 9.x and the comparison tests
+The `test` job fails on skipped tests. See the [development guide](docs/development.md#tests)
+for the rollback image, PostgreSQL and FFmpeg checks.
 
-The Python tests are a required check on every pull request.
+## Database changes
 
-```bash
-# uv creates .venv and installs the locked dependency set (Python 3.14)
-uv sync --locked --extra dev
-source .venv/bin/activate
-pre-commit install
-python -m pytest tests/ -v
-```
+Preserve every observation. Store new state beside the old state.
+Never log message content. Hide chat and topic IDs and titles by default.
+Read the [archive and privacy rules](docs/development.md#two-rules-that-come-first)
+before changing a write or removal path.
 
-## Development Workflow
+- Scope queries by account. Store marked chat IDs and UTC timestamps.
+  Apply the same conversions on insert and update.
+- Update the SQL and migration code in `rust/crates/ta-db/`.
+  Keep revision `044` for 10.0.x. Cover existing archives at `044` too.
+- Test fresh databases, upgrades and a second migration on SQLite and PostgreSQL.
+  Follow the [database checklist](docs/development.md#database-changes).
 
-### Branch Naming
+## Pull requests
 
-- `feat/` — New features
-- `fix/` — Bug fixes
-- `docs/` — Documentation updates
-- `refactor/` — Code refactoring
-- `test/` — Test additions/updates
+Use [Conventional Commits](https://www.conventionalcommits.org/) for commits
+and the PR title. Describe the change, its tests and any upgrade steps.
+State what it deletes, overwrites and forgets, in that order.
 
-### Commit Messages
-
-We follow [Conventional Commits](https://www.conventionalcommits.org/):
-
-```
-type(scope): description
-```
-
-Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `ci`
-
-Examples:
-
-- `feat(viewer): add message search`
-- `fix(backup): handle timezone-aware datetimes in updates`
-- `docs(readme): update Docker configuration section`
-
-### Pull Requests
-
-1. Create a feature branch from `main` (the default branch)
-2. Make your changes
-3. For Rust changes, run the Rust commands above
-4. Run the Python tests: `python -m pytest tests/ -v`
-5. For Python changes, run `ruff check .` and `ruff format --check .`
-6. Submit a PR with a clear description using the PR template
-
-Four checks are required on `main`: `test`, `ruff`, `Analyze` and
-`build (strict)`. The Rust, comparison and upgrade checks also run on every pull
-request. See [the list of checks](docs/development.md#branches-commits-and-pull-requests).
+The required checks on `main` are `test`, `ruff`, `Analyze` and `build (strict)`.
+Check the [other CI jobs](docs/development.md#branches-commits-and-pull-requests) too.
 
 ### Release notes for parallel changes
 
-For each change that affects users or documentation, add a file under `changelog.d/`.
-Use the branch name and the `.md` extension. Encode `%` as `%25` first, then
-`/` as `%2F`. For example, `fix/archive-viewer` gives `fix%2Farchive-viewer.md`
-and `fix/archive/viewer` gives `fix%2Farchive%2Fviewer.md`.
-Write one or more bullets without headings.
+For each user-facing change or documentation update, add bullets without
+headings to `changelog.d/<encoded-branch>.md`. Encode `%` as `%25` first,
+then `/` as `%2F`. For example, `fix/viewer-search` gives `fix%2Fviewer-search.md`.
 
-In the release PR, move every pending bullet into the appropriate section of
-[the changelog](docs/CHANGELOG.md) under `## [Unreleased]`. Add the PR numbers
-and remove the incorporated fragments in the same commit. Give the section its
-version and date, then restore an empty `## [Unreleased]` above it.
+In the release PR, move the bullets under `## [Unreleased]` in the
+[changelog](docs/CHANGELOG.md). Add PR numbers and remove the fragments
+in the same commit. Give the section a version and date. Restore an empty
+`## [Unreleased]` above it. Before tagging, check that
+`git ls-files 'changelog.d/*.md'` returns no files.
 
-Before tagging, check that `git ls-files 'changelog.d/*.md'` returns no files.
-The release script checks for the version heading. The release workflow reads
-only the versioned section in the changelog.
+## Issues and security
 
-## Code Style
-
-For Rust, `cargo fmt` and `cargo clippy` with `-D warnings` decide. For Python:
-
-- Follow PEP 8 guidelines (enforced by Ruff)
-- Use type hints for function signatures
-- Prefer f-strings for string formatting
-- Write self-documenting code; add comments only for complex logic
-- Keep functions focused and testable
-
-### Linting and Formatting Python
-
-We use [Ruff](https://docs.astral.sh/ruff/) for both linting and formatting:
-
-```bash
-# Check for lint issues
-ruff check .
-
-# Auto-fix lint issues
-ruff check --fix .
-
-# Check formatting
-ruff format --check .
-
-# Auto-format
-ruff format .
-```
-
-## Data Consistency Rules
-
-When modifying the Python database code, verify:
-
-- All `chat_id` values use marked format (via `_get_marked_id()`)
-- All datetime values pass through `_strip_tz()` before DB operations
-- INSERT and UPDATE operations handle the same fields identically
-- Tests exist in `tests/test_db_adapter.py` for data type handling
-
-See the [AGENTS.md](AGENTS.md) for detailed consistency rules.
-
-## Testing the Python Code
-
-```bash
-# Run all tests
-python -m pytest tests/ -v
-
-# Run with coverage
-python -m pytest tests/ --cov=telegram_archive --cov-report=term-missing
-
-# Run a specific test file
-python -m pytest tests/test_db_adapter.py -v
-```
-
-### When to Add Tests
-
-- Fixing a bug — write a test that would have caught it
-- Adding DB operations — test data type handling
-- Modifying config parsing — test edge cases
-- Adding new features — test happy path and error cases
-
-## Project Structure
-
-```
-rust/                   # The 10.x program: a Cargo workspace
-├── crates/             # ta-cli builds the program, ta-viewer* the viewer, ta-backup and ta-listener the capture
-├── ci/                 # Scripts for the PostgreSQL and upgrade tests
-├── docker/             # Notes for the 10.x images
-└── parity/             # Comparisons with the Python program
-telegram_archive/       # The 9.x package, and the web interface of both versions
-├── __init__.py         # Version and the lazy Python API
-├── __main__.py         # Entry point
-├── alembic.ini         # Migrations config: alembic -c telegram_archive/alembic.ini ...
-├── alembic/            # env.py and versions/, shipped in the wheel
-├── config.py           # Environment variable handling
-├── telegram_backup.py  # Core backup logic
-├── realtime.py         # WebSocket real-time updates
-├── db/
-│   ├── adapter.py      # Database operations (SQLAlchemy async)
-│   ├── models.py       # SQLAlchemy models
-│   └── session.py      # Database session management
-└── web/
-    ├── main.py         # FastAPI application
-    ├── static/         # CSS, JS, images (10.x serves these too)
-    └── templates/      # The web interface (10.x serves it too)
-src/                    # Old package name, kept for Docker compose files; not in the wheel
-```
-
-## Reporting Bugs
-
-Please use the [GitHub issue tracker](https://github.com/GeiserX/Archive-TG/issues) with the bug report template. Include:
-
-- Clear description
-- Steps to reproduce
-- Expected vs actual behavior
-- Docker logs if applicable
-
-## Feature Requests
-
-Open an issue with the feature request template. Include:
-
-- Clear use case
-- Proposed solution
-- Alternatives considered
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the GPL-3.0 License.
+Use the [issue forms](https://github.com/GeiserX/Archive-TG/issues/new/choose)
+for bugs, questions and feature requests. Never publish personal information,
+private conversations, secrets or deployment details. Report vulnerabilities
+privately through the [security policy](SECURITY.md).

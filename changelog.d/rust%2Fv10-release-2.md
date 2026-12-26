@@ -1,1 +1,0 @@
-- Test native wheel contents and release notes without publishing a package.

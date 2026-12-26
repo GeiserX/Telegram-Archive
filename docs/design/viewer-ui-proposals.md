@@ -348,7 +348,7 @@ Dark versions: [desktop chat](mockups/modern-minimal/dark/02-chat-desktop.webp),
 
 **The existing themes keep their current ids.** Every saved choice and every `?theme=` link keeps working. Slate keeps its own blue-grey panels on purpose, because the refined slate values (`#17202D`, `#294E78`) come out almost the same as Telegram Night. It takes the refined slate shapes and muted header icons. Telegram Night takes Desktop Night's exact values. Day takes the refined slate repair, with a light slate canvas, white incoming and `#DEF1FD` outgoing bubbles. Paper gets the token-based quotes and pills. AMOLED, Forest and Aubergine keep their colours and gain the new shapes.
 
-Theme ids must be 3 to 16 lowercase letters, because `_sanitize_theme_slug` in [`telegram_archive/web/main.py`](../../telegram_archive/web/main.py) drops anything else. That rules out ids such as `telegram-day`.
+Theme ids must be 3 to 16 lowercase letters, because `_sanitize_theme_slug` in [`telegram_archive/web/main.py`](https://github.com/GeiserX/Archive-TG/blob/v9.16.2/telegram_archive/web/main.py) drops anything else. That rules out ids such as `telegram-day`.
 
 ### Suggested theme list
 
@@ -369,7 +369,7 @@ Theme ids must be 3 to 16 lowercase letters, because `_sanitize_theme_slug` in [
 
 ## Implementation plan
 
-Each phase is one pull request. Phases 1 and 2 give most of the visible change. Almost everything lives in [`telegram_archive/web/templates/index.html`](../../telegram_archive/web/templates/index.html). That file holds the style block at lines 46 to 894, the Tailwind config at 895 to 945, the boot script at 20 to 35, the template and the app script.
+Each phase is one pull request. Phases 1 and 2 give most of the visible change. Almost everything lives in [`web/templates/index.html`](../../web/templates/index.html). That file holds the style block at lines 46 to 894, the Tailwind config at 895 to 945, the boot script at 20 to 35, the template and the app script.
 
 ### Phase 1: tokens
 
@@ -386,7 +386,7 @@ No visible change on Slate. The goal is that every colour comes from a variable.
 - Add `system`, `telegram`, `iosnight`, `minimal` and `graphite`, and retune `slate`, `night`, `day` and `paper`.
 - Update `KNOWN_THEMES` at line 31 and `viewerThemes` near line 5381 together, with new swatch dots and a "Match system" row. The boot script falls back to `system` and listens to `prefers-color-scheme` changes.
 - Update `<meta name="theme-color">` from the theme's panel colour on every change.
-- Ship the default pattern and gradient as a static file in [`telegram_archive/web/static/`](../../telegram_archive/web/static/). `VIEWER_CHAT_BACKGROUND` still replaces it. Its injection sits in `telegram_archive/web/main.py` near lines 740 to 760.
+- Ship the default pattern and gradient as a static file in [`web/static/`](../../web/static/). `VIEWER_CHAT_BACKGROUND` still replaces it. Its injection sits in `telegram_archive/web/main.py` near lines 740 to 760.
 - Update the theme table and the default in [`docs/viewer/themes.md`](../viewer/themes.md), with new screenshots in [`docs/images/screenshots/`](../images/screenshots/). Update the `VIEWER_DEFAULT_THEME` row in [`docs/reference/environment-variables.md`](../reference/environment-variables.md).
 
 ### Phase 3: structure in CSS and the template
@@ -402,7 +402,7 @@ No visible change on Slate. The goal is that every colour comes from a variable.
 
 ### Phase 4: data the look needs
 
-- Return the last message text and its sender with each chat for the chat list preview. The data comes from `get_all_chats` in [`telegram_archive/db/adapter.py`](../../telegram_archive/db/adapter.py) near line 1286 and goes out through `/api/chats` in `telegram_archive/web/main.py` at line 2834. It has to work on SQLite and PostgreSQL and respect viewer account restrictions.
+- Return the last message text and its sender with each chat for the chat list preview. The data comes from `get_all_chats` in [`telegram_archive/db/adapter.py`](https://github.com/GeiserX/Archive-TG/blob/v9.16.2/telegram_archive/db/adapter.py) near line 1286 and goes out through `/api/chats` in `telegram_archive/web/main.py` at line 2834. It has to work on SQLite and PostgreSQL and respect viewer account restrictions.
 - The chat header status: a member count or "private chat" instead of the raw type.
 - A grouping window, so the same sender starts a new run after 15 minutes.
 - The voice waveform, if the archive keeps the waveform bytes. Any new column goes beside existing data, never in place of it, with an idempotent migration.

@@ -19,17 +19,16 @@ reviews:
     - "!dist/**"
     - "!**/__pycache__/**"
     - "!**/*.pyc"
-    - "!telegram_archive/alembic/versions/**"
     - "!rust/crates/ta-viewer/api/vendor/**/*.js"
     - "!rust/crates/ta-viewer/api/vendor/**/*.css"
     - "!rust/crates/ta-viewer/api/vendor/**/*.map"
   path_instructions:
-    - path: "telegram_archive/**"
+    - path: "rust/crates/**"
       instructions: |
         Check for proper async/await usage and connection cleanup.
         Verify Telegram API calls handle rate limits and session expiry.
         Ensure no PII or message content is logged.
-    - path: "telegram_archive/db/**"
+    - path: "rust/crates/ta-db/**"
       instructions: |
         Verify SQL queries are parameterized (no string interpolation).
         Check for proper connection pooling and transaction handling.
@@ -64,5 +63,4 @@ knowledge_base:
   code_guidelines:
     enabled: true
     filePatterns:
-      - "CLAUDE.md"
       - "CLAUDE.md"

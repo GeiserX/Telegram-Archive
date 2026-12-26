@@ -1,1 +1,0 @@
-- Media of groups and channels from archives started before v4.0.5 shows again in the viewer, downloads, thumbnails and HTML exports. The files stay where they are. A file is shown only when its content hash, or its Telegram file id name and size, ties it to the group's or channel's row. A user chat's file with the same name stays hidden.

@@ -1,1 +1,0 @@
-The v10 messages API supports symmetric date-and-id cursors. Pair `before_date` with `before_id` and `after_date` with `after_id` when paging around a jump target, including imported history whose ids and dates are out of order.

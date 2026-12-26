@@ -11,7 +11,7 @@ use ta_viewer::{DatabaseProbe, ViewerConfig, ViewerError, router};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-const WEB: &str = "../../../telegram_archive/web";
+const WEB: &str = "../../../web";
 
 fn app(config: ViewerConfig) -> Router {
     router(config, Router::new())
@@ -88,6 +88,17 @@ async fn page_matches_repository_template_with_all_replacements() {
         .replace("__VIEWER_CHAT_BACKGROUND__", "--viewer-chat-background: url('/static/1_WALL-photo.jpg'); --viewer-chat-tint: linear-gradient(rgb(var(--tg-n950) / 0.55), rgb(var(--tg-n950) / 0.55)); --tg-wall-pattern: none; --tg-wall-gradient: none; --tg-service-bg: rgb(var(--tg-sidebar)); --tg-service-fg: rgb(var(--tg-text)); --tg-float-pill-bg: rgb(var(--tg-sidebar));")
         .replace("__VIEWER_MEDIA_OPEN__", r#"{"file": false, "path": true}"#);
     assert_eq!(body, expected);
+    // A token the viewer does not fill would reach the reader as it is.
+    let left: Vec<&str> = expected
+        .split("__")
+        .map(|name| name.trim_start_matches('_'))
+        .filter(|name| name.len() > 1 && name.starts_with(|c: char| c.is_ascii_uppercase()))
+        .filter(|name| {
+            name.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+        .collect();
+    assert_eq!(left, Vec::<&str>::new());
 }
 
 #[tokio::test]

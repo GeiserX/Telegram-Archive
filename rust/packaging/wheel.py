@@ -308,7 +308,7 @@ def entries(repo, binary, target, unchecked=False):
     out = [(f"{PACKAGE}/{rel}", _packed(SHIM / rel), False) for rel in SHIM_FILES]
     out.append((f"{PACKAGE}/_version.py", f'__version__ = "{version}"\n'.encode(), False))
     out.append((f"{PACKAGE}/_bin/{_exe(target)}", program, True))
-    web = Path(repo) / "telegram_archive" / "web"
+    web = Path(repo) / "web"
     if not (web / "templates" / "index.html").is_file():
         raise PackagingError(f"{web}/templates/index.html is missing; the viewer cannot start without it")
     for sub in WEB_SUBDIRS:
@@ -438,7 +438,7 @@ def check(path, repo, unchecked=False):
         sources = {f"{PACKAGE}/{rel}": SHIM / rel for rel in SHIM_FILES}
         sources |= {f"{info}/licenses/{n}": Path(repo) / n for n in data.get("license-files", [])}
         for sub in WEB_SUBDIRS:
-            for rel, source in _files_under(Path(repo) / "telegram_archive" / "web" / sub):
+            for rel, source in _files_under(Path(repo) / "web" / sub):
                 sources[f"{PACKAGE}/web/{sub}/{rel}"] = source
         for name, source in sources.items():
             if name in names and z.read(name) != _packed(source):

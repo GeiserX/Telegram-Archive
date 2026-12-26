@@ -65,14 +65,6 @@ cargo test --test engine postgres_capture -- --ignored
 cargo build --bin rust-replay
 ```
 
-From the repository root, set `CANDIDATE` to the absolute path of the
-built executable and run both comparisons.
-
-```sh
-python -m rust.parity.backup --candidate "$CANDIDATE" --all --backend both
-python -m rust.parity.backup --candidate "$CANDIDATE" --fixture rust/crates/ta-backup/tests/alternate.json --backend both
-```
-
 ## Scope
 
 File transports implement `Client::download_to` and save to the absent path

@@ -123,7 +123,7 @@ fn offline_page_matches_reference() {
     );
     assert_eq!(
         archive.text("css/style.css"),
-        include_str!("../../../../telegram_archive/web/static/export/style.css")
+        include_str!("../../../../web/static/export/style.css")
     );
     let index = archive.text("index.html");
     assert!(index.contains(

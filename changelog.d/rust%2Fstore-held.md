@@ -1,1 +1,0 @@
-- Report a session store held by another process as its own error that names the session file.

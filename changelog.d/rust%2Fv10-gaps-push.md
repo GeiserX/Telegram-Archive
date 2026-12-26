@@ -1,1 +1,0 @@
-- Web Push registration refuses keys that cannot encrypt a message (400), and unsubscribe answers 503 when the database could not remove the subscription, so the browser can retry.
