@@ -186,6 +186,7 @@ uvx pre-commit@4.6.2 run --all-files --show-diff-on-failure
 
 Review any edits from the hooks. Keep the Ruff versions in `.pre-commit-config.yaml` and `.github/workflows/lint.yml` in sync.
 Leave vendored files alone. `web/tests/test_page_assets.py` checks their hashes under `web/static/vendor/`.
+If a vendored file has no license header, put its license notice beside it and list both in `VENDOR-MANIFEST.txt`. `lottie-web-5.13.0.LICENSE.md` is an example.
 
 ## Database changes
 

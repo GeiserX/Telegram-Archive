@@ -1,6 +1,6 @@
 # Archive-TG viewer
 
-The Rust executable serves the existing web interface, static files, service worker, API and WebSocket. It shares a database connection pool across health checks and route handlers. The Python release remains the default.
+The Rust executable serves the existing web interface, static files, service worker, API and WebSocket. It shares a database connection pool across health checks and route handlers.
 
 ## Try a disposable archive
 
@@ -28,4 +28,4 @@ Visit <http://127.0.0.1:8000/>. Stop the process with Ctrl+C. Remove the tempora
 
 ## Adding routes
 
-Mount protected routes inside the authentication middleware. Handlers must apply the authenticated principal's account and chat grants to every lookup. Register independently authenticated provider callbacks separately and include new operations in the comparison suite.
+Mount protected routes inside the authentication middleware. Handlers must apply the authenticated principal's account and chat grants to every lookup. Register independently authenticated provider callbacks separately. Add new operations to `api/openapi.json`. If a response has times, booleans or Telegram ids that need conversion, also list its fields in `ta-viewer-shape/src/manifest.rs` and in `docs/rust-rewrite/API-10.md`.
