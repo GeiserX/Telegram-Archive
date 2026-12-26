@@ -7,7 +7,6 @@
   <a href="https://github.com/GeiserX/Archive-TG/actions/workflows/rust.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeiserX/Archive-TG/rust.yml?style=flat-square&label=tests" alt="Tests"></a>
   <a href="https://github.com/GeiserX/Archive-TG/blob/main/LICENSE"><img src="https://img.shields.io/github/license/GeiserX/Archive-TG?style=flat-square" alt="License"></a>
   <a href="https://hub.docker.com/r/drumsergio/telegram-archive"><img src="https://img.shields.io/docker/pulls/drumsergio/telegram-archive?style=flat-square&logo=docker" alt="Docker Pulls"></a>
-  <a href="https://codecov.io/gh/GeiserX/Archive-TG"><img src="https://codecov.io/gh/GeiserX/Archive-TG/graph/badge.svg" alt="Coverage"></a>
   <a href="https://owndata.club/projects/telegram-archive/"><img src="https://owndata.club/assets/badge/member.svg" alt="Member of OwnDataClub"></a>
 </p>
 

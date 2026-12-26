@@ -1,6 +1,7 @@
-"""Differential test only. Run with the repository's Python environment.
+"""Differential test only. Compares Rust migrations with Python 9.14.2.
 
-Requires initdb and pg_ctl on PATH. All databases, including the PostgreSQL
+TA_PYTHON_REFERENCE is a checkout of that release. Run this with its Python
+environment. rust.yml shows both steps. Requires initdb and pg_ctl on PATH. All databases, including the PostgreSQL
 cluster, are disposable. No existing database URL or service is used.
 """
 
@@ -16,7 +17,7 @@ import sqlalchemy as sa
 from legacy_cases import LEGACY, prepare, rows, violations
 
 CRATE = Path(__file__).resolve().parents[1]
-ROOT = CRATE.parents[2]
+ROOT = Path(os.environ["TA_PYTHON_REFERENCE"]).resolve()
 sys.path.insert(0, str(ROOT))
 
 # The only columns v10 adds to a 9.x table (ta_db::migrate V10_COLUMNS).

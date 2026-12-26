@@ -20,7 +20,7 @@ body:
         - Web Viewer
         - Database
         - Docker / Deployment
-        - Upgrading from v2 to v3
+        - Upgrading from 9.x to 10.x
         - Performance
         - Other
     validations:
@@ -46,7 +46,7 @@ body:
     id: config
     attributes:
       label: Current Configuration
-      description: Share relevant parts of your configuration (remove sensitive data!)
+      description: Show the relevant settings with fake values. Omit credentials and private details.
       render: shell
       placeholder: |
         CHAT_TYPES=private,groups

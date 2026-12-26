@@ -172,7 +172,7 @@ mod tests {
 
     use crate::{ViewerConfig, router};
 
-    const WEB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../telegram_archive/web");
+    const WEB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../web");
 
     #[tokio::test]
     async fn unconfigured_login_503_logs_matched_route_not_unrouted() {

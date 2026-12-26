@@ -30,8 +30,7 @@ fn embedded_text_has_no_carriage_returns() {
     let root = repo();
     let mut files = Vec::new();
     walk(&root.join("rust/crates"), &mut files);
-    walk(&root.join("tests/fixtures"), &mut files);
-    files.push(root.join("telegram_archive/web/static/export/style.css"));
+    files.push(root.join("web/static/export/style.css"));
     files.push(root.join("pyproject.toml"));
     assert!(files.len() > 100, "found only {} files", files.len());
     let with_cr: Vec<_> = files

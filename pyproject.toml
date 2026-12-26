@@ -1,8 +1,6 @@
-[build-system]
-# 77 is the first setuptools that reads a PEP 639 license expression.
-requires = ["setuptools>=77.0"]
-build-backend = "setuptools.build_meta"
-
+# The release version and the package metadata. The Rust build, the wheel builder
+# and the release checks read them from here. rust/packaging/wheel.py builds the
+# PyPI packages, so there is no build backend and there are no dependencies.
 [project]
 name = "telegram-archive"
 version = "10.0.0"
@@ -24,83 +22,11 @@ classifiers = [
     "Topic :: System :: Archiving :: Backup",
 ]
 
-dependencies = [
-    "telethon>=1.44.0",
-    "python-socks[asyncio]>=2.7.1",
-    "APScheduler>=3.10.4",
-    "python-dotenv>=1.0.1",
-    "cryptg>=0.4.0",
-    "fastapi>=0.115.0",
-    "uvicorn>=0.32.0",
-    "jinja2>=3.1.4",
-    "httpx>=0.28.1",
-    "websockets>=12.0",
-    "sqlalchemy[asyncio]>=2.0.36",
-    "aiosqlite>=0.20.0",
-    "asyncpg>=0.30.0",
-    "psycopg2-binary>=2.9.9",
-    "alembic>=1.14.0",
-    "greenlet>=3.1.0",
-    "beautifulsoup4>=4.12.0",
-    "ijson>=3.5.1",
-    "pywebpush>=2.3.0",
-    "py-vapid>=1.9.4",
-    "cryptography>=50.0.0",
-    "Pillow>=12.3.0",
-    "qrcode>=8.2",
-]
-
-[project.optional-dependencies]
-dev = [
-    # 9.0 for the built-in `subtests` fixture the equivalence matrices use;
-    # on 7.x/8.x those tests fail at collection rather than run.
-    "pytest>=9.0",
-    "pytest-asyncio>=0.26.0",
-    "pytest-cov>=7.1.0",
-    "ruff==0.17.8",
-    "pre-commit>=4.5.1",
-]
-
-[dependency-groups]
-# Standalone runtime set for the viewer image: Dockerfile.viewer installs ONLY
-# this group, so the internet-facing container carries no telethon, cryptg,
-# psycopg2-binary or APScheduler it can never import. Every entry MUST mirror
-# the exact requirement string in [project] dependencies —
-# tests/test_viewer_dependency_group.py enforces the subset.
-viewer-runtime = [
-    "python-dotenv>=1.0.1",
-    "fastapi>=0.115.0",
-    "uvicorn>=0.32.0",
-    "jinja2>=3.1.4",
-    "websockets>=12.0",
-    "sqlalchemy[asyncio]>=2.0.36",
-    "aiosqlite>=0.20.0",
-    "asyncpg>=0.30.0",
-    "greenlet>=3.1.0",
-    "pywebpush>=2.3.0",
-    "py-vapid>=1.9.4",
-    "cryptography>=50.0.0",
-    "Pillow>=12.3.0",
-]
-
 [project.urls]
 Homepage = "https://github.com/GeiserX/Archive-TG"
 Repository = "https://github.com/GeiserX/Archive-TG"
 Issues = "https://github.com/GeiserX/Archive-TG/issues"
 Changelog = "https://github.com/GeiserX/Archive-TG/blob/main/docs/CHANGELOG.md"
-
-[project.scripts]
-archive-tg = "telegram_archive.__main__:main"
-telegram-archive = "telegram_archive.__main__:main"
-
-[tool.setuptools.packages.find]
-# Only the package. src/ is the old name the Docker images keep for existing
-# compose files; it never ships in the wheel.
-include = ["telegram_archive", "telegram_archive.*"]
-exclude = ["*.__pycache__"]
-
-[tool.setuptools.package-data]
-telegram_archive = ["web/templates/**/*", "web/static/**/*", "alembic.ini", "alembic/script.py.mako"]
 
 [tool.ruff]
 target-version = "py314"
@@ -109,7 +35,7 @@ line-length = 120
 [tool.ruff.per-file-target-version]
 # Rollback scripts run on Pythons we do not control: the inline Python of
 # rollback-viewer.sh uses the host's python3. Keep them parseable on 3.8;
-# tests/test_rollback_scripts_python_floor.py checks the same floor.
+# tests/repo/test_rollback_scripts_python_floor.py checks the same floor.
 "scripts/prepare_viewer_rollback.py" = "py38"
 
 [tool.ruff.lint]
@@ -136,19 +62,8 @@ ignore = [
     "UP042",  # replace-str-enum (keep existing pattern for consistency)
 ]
 
-[tool.ruff.lint.per-file-ignores]
-# Scripts and migrations have less strict requirements
-"scripts/*" = ["F841", "B007"]
-# Argparse subparsers are assigned for side effects
-"telegram_archive/__main__.py" = ["F841"]
-# Core backup has intentional variable assignments and zip patterns
-"telegram_archive/telegram_backup.py" = ["F841", "B905"]
-# Test mocks are assigned for patching side effects
-"tests/*" = ["F841"]
-# Alembic migrations use dialect variable for inspection
-"telegram_archive/alembic/*" = ["F841"]
-
 [tool.ruff.lint.isort]
+# The released 9.x package, which the migration and rollback tests import.
 known-first-party = ["telegram_archive"]
 
 [tool.ruff.format]
@@ -156,5 +71,4 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
-testpaths = ["tests"]
+testpaths = ["web/tests", "tests/repo"]

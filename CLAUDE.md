@@ -13,9 +13,9 @@ You assist developers working on Archive-TG.
 
 ## Tech Stack
 
-- Python
-- FastAPI
-- sqlalchemy
+- Rust 2024, Tokio and grammers
+- Axum for the viewer
+- SQLx with SQLite and PostgreSQL
 
 > **AI Assistance:** Let AI analyze the codebase and suggest additional technologies and approaches as needed.
 
@@ -71,14 +71,14 @@ A new or wider removal path needs a config flag that defaults to keeping data, a
 ### ✅ Always (do without asking)
 
 - Read any file in the project
-- Modify files in telegram_archive/ or lib/
+- Modify code in `rust/crates/` and the page in `web/`
 - Run build, test, and lint commands
 - Create test files
 - Fix linting errors automatically
 
 ### ⚠️ Ask First
 
-- Add new dependencies to package.json
+- Add new dependencies to Cargo or npm manifests
 - Modify configuration files at root level
 - Create new modules or directories
 - Refactor code structure significantly
@@ -92,17 +92,10 @@ A new or wider removal path needs a config flag that defaults to keeping data, a
 
 ## Code Style
 
-- **Naming:** follow idiomatic conventions for the primary language
-- **Logging:** [90m⏭ Skip[39m
-
-Follow these conventions:
-
-- Follow PEP 8 style guidelines
-- Use type hints for function signatures
-- Prefer f-strings for string formatting
-- Write self-documenting code
-- Add comments for complex logic only
-- Keep functions focused and testable
+- Follow Rust naming conventions. Run rustfmt and Clippy.
+- Write self-documenting code.
+- Add comments for complex logic only.
+- Keep functions focused and testable.
 
 ## 🔐 Security Configuration
 
@@ -132,71 +125,50 @@ Follow these conventions:
 
 ### Module Structure
 
-Publish the native wheels to PyPI as `telegram-archive` with the `telegram_archive` import and both command names, so 9.x upgrades in place. `archive-tg` on PyPI is one pure wheel without files that depends on the same version of `telegram-archive`. Never put files or commands in it: two packages must not own the same files. `src/` is only a compatibility package the Docker images ship for compose files that still run `python -m src ...` or `uvicorn src.web.main:app`. Every `src.<name>` import returns the `telegram_archive.<name>` module object. It is not in the wheel. Never add code there, and never import `src` from the package.
+The workspace is in `rust/`. Find these crates under `rust/crates/`.
 
-- **`telegram_archive/telegram_backup.py`** — Scheduled backup flow: `backup_all()` → `_backup_dialog()` → iterates messages → `_process_message()` → `_commit_batch()`. Gap filling: `_fill_gaps()` → `_fill_gap_range()`. Forum topics: `_backup_forum_topics()`.
-- **`telegram_archive/listener.py`** — Real-time event handlers: `on_new_message`, `on_message_edited`, `on_message_deleted`, `on_chat_action`, `on_pinned_messages`. Instantiated with `TelegramListener(config, db, client)`.
-- **`telegram_archive/config.py`** — All config from env vars. The backup requires `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_PHONE` (or indexed `TG_ACCOUNT_<N>_*` accounts since 8.0); the viewer runs without credentials. Properties are lazy-parsed from env.
-- **`telegram_archive/message_utils.py`** — Shared utility module. Contains `extract_topic_id(message)` used by both backup and listener.
-- **`telegram_archive/db/adapter.py`** — Database operations. `telegram_archive/db/models.py` — SQLAlchemy models. `telegram_archive/db/base.py` — DB manager.
+- `ta-cli` runs `telegram-archive`. `ta-command` parses arguments. `ta-config` loads settings.
+- `ta-telegram` owns sessions. Backup needs `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` and `TELEGRAM_PHONE` or complete `TG_ACCOUNT_<N>_*` accounts. Give the viewer no Telegram credentials.
+- `ta-capture` reads history. `ta-listener` processes updates. `ta-backup` writes batches. `ta-reconcile` checks earlier messages.
+- `ta-db` owns migrations. Scope database operations by account.
+- `ta-viewer` and `ta-viewer-*` serve the API and `web/`. Enforce account and chat grants on every protected lookup.
+
+Publish the native wheels as `telegram-archive`. Keep the `telegram_archive` import and both command names for 9.x upgrades.
+The `archive-tg` wheel depends on that exact version. Never put program files or commands in it.
+See `rust/packaging/wheel.py` and `rust/packaging/tests/`.
 
 ### Forum Topic Filtering
 
-Topic IDs are extracted from `message.reply_to.reply_to_top_id` (primary) with fallback to `reply_to_msg_id`. General-topic messages carry NO `reply_to` (Telegram omits `top_msg_id` for General), so `extract_topic_id` returns None for them — `should_skip_topic` maps None to topic 1 when the chat's skip set contains 1, mirroring the archive's `coalesce(reply_to_top_id, 1)` General bucket. The `SKIP_TOPIC_IDS` env var uses format `chat_id:topic_id,...` parsed into `dict[int, set[int]]`.
+Keep `ta-capture/src/mapping.rs` and `ta-listener/src/wire.rs` in sync.
+Topic creation uses the message's own ID. For forum replies, use `reply_to_top_id` first, then `reply_to_msg_id`.
+Ordinary replies supply no topic. See `extract_topic_id` in `ta-messages/src/message.rs`.
+`ta-config/src/filters.rs` parses `SKIP_TOPIC_IDS` as comma-separated `chat_id:topic_id` pairs.
+`should_skip_topic` treats a missing topic as General (1). Test both cases in `ta-messages/tests/message.rs` and `ta-config/tests/accounts.rs`.
 
 ### YouTube Link-Preview Videos (#440)
 
-Telegram attaches the playable file to its own link preview, so a posted YouTube
-link archives like any other document. There is no yt-dlp in this project;
-declining Telegram's attachment is the whole mechanism.
-
-- `DOWNLOAD_YOUTUBE_VIDEOS` (default **off**) gates it, and
-  `YOUTUBE_VIDEOS_DELETE_EXISTING` (default **off**) removes what earlier runs
-  downloaded. Two flags on purpose: the first defaults to off, so deleting on it
-  alone would erase already-archived video on every deployment that upgraded.
-- **The thumbnail is not the video.** A `WebPage` carries a `.photo` (the card
-  picture, tens of KB) or a `.document` (the file). Only the document side is
-  gated. Its database twin is `media.mime_type IS NOT NULL`, non-NULL exactly for
-  document-backed rows because `extract_media_attributes` reads mime_type off
-  `.document`. `is_youtube_preview_video` and
-  `DatabaseAdapter.get_webpage_preview_documents` must stay the same predicate.
-- **Deleting the chat-folder entry frees nothing** when `DEDUPLICATE_MEDIA` is on:
-  it is a symlink into `_shared/`, and one blob can sit behind many rows.
-  `_cleanup_youtube_videos` reaps the blob too, but only after
-  `count_shared_blob_references` (all accounts, by file name OR content hash,
-  media and media_versions) reports none and no chat folder links to it. Rows
-  from before content hashing carry no hash, so a hash-only count is not enough.
-  Nothing else in this codebase reclaims a `_shared` blob — `_cleanup_existing_media`
-  (SKIP_MEDIA_CHAT_IDS) still leaves them behind.
-- **A link whose `_shared` entry is gone is broken, not trusted.**
-  `broken_shared_link_target` (message_utils) is the one test. VERIFY_MEDIA, the
-  download path and the transcription drain repair such a row through
-  `media_integrity.repair_media_row`: a copy on disk is placed under the name the
-  link holds (the link is never rewritten), otherwise the row goes back to
-  `downloaded=0`. A `_shared` entry that exists but cannot be followed (git-annex,
-  #143) stays trusted. Never move a published blob out of `_shared`.
+- Telegram supplies the preview document. Gate downloads with `DOWNLOAD_YOUTUBE_VIDEOS`. Cleanup requires `YOUTUBE_VIDEOS_DELETE_EXISTING=true` and `DOWNLOAD_YOUTUBE_VIDEOS=false`. Both flags default to false in `ta-config/src/media.rs`.
+- Keep photo-only previews. Gate previews that carry a document. Keep `ta-capture/src/mapping.rs`, `ta-listener/src/media.rs` and `ta-cli/src/media/pending.rs` consistent. For cleanup, `ta-media-db/src/cleanup.rs` checks the YouTube URL and selects `webpage` rows with a non-null `mime_type`. See `a_youtube_preview_photo_survives_the_video_cleanup` in `ta-capture/src/tests.rs`.
+- Never move a published blob out of `_shared`. Before reclaiming one, check paths, file names and content hashes across all accounts in `media` and `media_versions`. Older rows can lack a hash. Check chat folder links too. See `ta-media-db/tests/cleanup.rs`.
+- Use `broken_shared_link_target` in `ta-media/src/layout.rs`. An existing shared entry that cannot be followed stays trusted. For a missing target, restore the file under the same name or mark the row for another download. Preserve the link. See `ta-media/src/integrity.rs` and `ta-media-db/src/verify.rs`.
 
 ### Logging Rules
 
-- **By default, never log chat IDs, chat titles, topic IDs or topic titles.** Log only aggregated counts (e.g., "skipping N topics across M chats").
-- **Naming a chat is the operator's choice.** With `LOG_CHAT_TITLES=true` (off by default), any log line where knowing the chat helps the operator may name it: the title through `chat_title_for_log(entity, config)` and, where useful, the id through `chat_id_for_log(chat_id, config)` (the marked id the archive stores, `-100…` for a channel; both in `telegram_archive/message_utils.py`). Always go through these gates, called inline by bare name, never unconditionally; with the flag off they return "" and the line is unchanged. Pass the chat entity, never a telethon `Dialog` (its title is the person's name in a private chat). `tests/test_no_account_pii_in_logs.py` exempts exactly these two names (and the id sink's first argument), and flags a chat object formatted whole (`{entity}`, its repr holds title and id) or a `get_peer_id(...)` anywhere else on a log line; do not rebind them, and do not widen `CHAT_ID_LOG_ALLOWLIST` instead.
-- **Never log message content**, flag or no flag.
+- **By default, never log chat IDs, chat titles, topic IDs or topic titles.** Log aggregate counts only.
+- **Never log message content**, even with logging enabled. Never print a whole peer or a private contact's name.
+- Only the operator can opt in with `LOG_CHAT_TITLES=true`. Always use `chat_title_for_log` and `chat_id_for_log` from `ta-messages/src/identity.rs` with the actual setting. Pass a chat entity and a marked ID. Both gates return empty strings by default. The title gate returns “private chat” for a user with the flag on.
+- Follow `ta-capture/src/progress.rs` for backup titles and `ta-telegram/src/updates.rs` for the channel title and ID in a dropped replay warning.
+- Use `ta_say::say!`, `ta_say::say_to!` or `ta_db::viewer_log` for runtime logs. Never bypass the gates or widen the stderr exceptions to silence tests. Run `ta-say/tests/ids.rs`, `direct_stderr.rs` and `log_level.rs`. Check the actual output in `ta-capture/src/tests/log_lines.rs` and the gates in `ta-messages/tests/message.rs`.
 
 ## CI/CD Pipeline
 
-### Lint Workflow (`.github/workflows/lint.yml`)
+Follow [Development](docs/development.md#tests) for the commands. Run all relevant tests before pushing.
+From `rust/` run rustfmt, Clippy with warnings denied and the locked workspace tests as in `.github/workflows/rust.yml`.
+From the root always run `uvx ruff@0.17.8 check .` and `uvx ruff@0.17.8 format --check .`.
 
-CI runs **both** `ruff check .` AND `ruff format --check .`. Always run both locally before pushing:
-```bash
-python3 -m ruff check . && python3 -m ruff format --check .
-```
-
-### Test Workflow (`.github/workflows/tests.yml`)
-
-- Runs `pytest tests/` with `--cov=telegram_archive --cov-report=xml`
-- Uploads to Codecov
-- Python 3.14 on Ubuntu
-- Web tests (test_database_viewer, test_multi_user_auth, test_v720_features) require FastAPI/pydantic — may fail locally if versions mismatch
+The required checks on `main` are `test`, `ruff`, `Analyze` and `build (strict)`.
+`tests.yml` runs the page, repository, upgrade and Compose checks. Its `test` job rejects skips.
+`codeql.yml` analyzes Python and JavaScript in separate jobs. `docs.yml` builds and checks the site.
 
 ### CodeRabbit
 
@@ -208,71 +180,29 @@ python3 -m ruff check . && python3 -m ruff format --check .
 
 ## Testing — Critical Patterns
 
-### MagicMock Truthiness Pitfall
-
-When using `MagicMock()` for Telegram message objects, any attribute access returns a truthy MagicMock. This breaks code that checks `message.reply_to` or `getattr(reply_to, "forum_topic", False)`.
-
-**ALWAYS set these on mock messages:**
-```python
-msg = MagicMock()
-msg.reply_to = None  # Prevents false-positive topic filtering
-```
-
-**ALWAYS set this on mock configs that use `MagicMock()` (not real Config):**
-```python
-config.should_skip_topic = MagicMock(return_value=False)
-config.download_youtube_videos = False  # real default; a MagicMock reads truthy
-```
-
-`download_youtube_videos` matters because its real default is `False` and a bare
-`MagicMock()` attribute is truthy, so a mock config silently gets the OPPOSITE of
-what ships. A test that means "stock configuration" has to say so.
-
-### Test Style
-
-- Existing tests use `unittest.TestCase` with `MagicMock`/`AsyncMock` — follow this pattern for consistency
-- Config tests use `patch.dict(os.environ, {...}, clear=True)` — required env vars: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_PHONE` (or a complete `TG_ACCOUNT_<N>_*` triple)
-- Async tests need no decorator: `asyncio_mode = "auto"` in pyproject.toml
-- The `TelegramBackup` is instantiated via `TelegramBackup.__new__(TelegramBackup)` with mocked `db`, `client`, `config`
-
-### Frameworks
-
-Use: pytest, pytest-asyncio, pytest-cov
-
-### Coverage Target: 96%+ (non-web), 30-75% (web modules on CI)
-
-- Web tests use `pytest.importorskip("fastapi")` — they skip locally when pydantic versions mismatch but run on CI (Python 3.14, Ubuntu)
-- `asyncio_mode = "auto"` in pyproject.toml means `@pytest.mark.asyncio` decorators are NOT needed
-- GitGuardian scans PRs — avoid realistic-looking passwords/secrets even in test data (use obvious fakes like `test@value/here`)
-- Test files use `unittest.TestCase` classes with `setUp`/helper methods for mock wiring
+- Put unit tests next to the code and integration tests in the crate's `tests/` directory. Use `#[tokio::test]` for async database tests. See `ta-db/tests/archive.rs`.
+- Use synthetic messages, disposable archives and obviously fake secrets. See `ta-capture/src/tests.rs` for scripted replies and `ta-config/tests/startup.rs` for `Config::from_map` and defaults.
+- Use `bash ci/integration.sh` from `rust/` for PostgreSQL and media tests. The script starts its own socket-only cluster. Run the separate migration comparison as shown in `.github/workflows/rust.yml`.
 
 ### Version Files
 
-Both `pyproject.toml` AND `telegram_archive/__init__.py` must be updated together when bumping versions — plus `uv.lock` and the image pins in `docker-compose.yml`, `README.md` and `scripts/migrate-sqlite-to-postgres.py` (`tests/test_release_pins.py` fails the release PR until every pin names the new version).
+Set `project.version` in `pyproject.toml`. `rust/crates/ta-export/build.rs` reads it for the native program.
+Update the image tags in `docker-compose.yml` and `README.md` in the same commit.
+Run `tests/repo/test_image_pins.py` and `tests/repo/test_release_name.py` to check pins and public names.
 
 ### Release Workflow
 
-CI auto-creates GitHub releases from `v*.*.*` tags via `.github/workflows/release.yml`, and the same tag publishes the package to PyPI through trusted publishing and the `pypi` environment. That job refuses a tag that differs from the version files. Do NOT manually create releases — just tag and push:
-```bash
-git tag v7.6.0 && git push origin v7.6.0
-```
+Never create releases manually. A pushed `v*.*.*` tag starts `.github/workflows/release.yml`.
+`rust/packaging/release_notes.py` requires the version or its numbered `-rc.N` candidate and a matching changelog section.
+Only stable tags publish wheels to PyPI through the `pypi` environment. Publish `telegram-archive` first and `archive-tg` second.
 
-## Alembic Migrations — Critical Reminders
+## Database Migrations
 
-- **The migrations ship in the package**: `telegram_archive/alembic.ini`, `telegram_archive/alembic/env.py` and `telegram_archive/alembic/versions/`. From a checkout, run `alembic -c telegram_archive/alembic.ini revision -m "..."` (or `upgrade head`). Code that needs the config calls `telegram_archive.db.migrations.alembic_config()`. `telegram-archive migrate` runs `upgrade head` for pip installs and fresh databases; it has no stamping ladder, which stays in `scripts/entrypoint.sh`.
-- **`Base.metadata.create_all(checkfirst=True)`** creates ALL tables from SQLAlchemy models at once, including tables that should be created by future Alembic migrations. This means pre-Alembic databases can have schema objects from migrations that haven't "run" yet.
-- **`scripts/entrypoint.sh`** stamps pre-Alembic databases by detecting which schema objects exist. **The stamping ladder is frozen at 018 on purpose** (both the PostgreSQL block and the SQLite block; the comment above the ladder explains why 019 to 022 added no rung, and 027 to 029 say the same in their headers). Do not add a rung for a new migration. A `create_all()` database is stamped at 018 and every later migration runs against a schema that may already have its objects, so the next bullet is what keeps it from crash-looping.
-- **Every migration MUST be idempotent.** Use `sa.inspect(conn)` to check if tables/columns/indexes exist before creating them. The stamping logic only helps fresh databases (no `alembic_version` table); databases already stamped at an older version skip stamping entirely, so Alembic runs the migration against a schema that `create_all()` may have already populated. Pattern:
-  ```python
-  conn = op.get_bind()
-  inspector = sa.inspect(conn)
-  if "my_column" not in {c["name"] for c in inspector.get_columns("my_table")}:
-      op.add_column(...)
-  if "my_table" not in inspector.get_table_names():
-      op.create_table(...)
-  ```
-- Check highest migration first, then descend (009 → 008 → 007 → ...).
-- Test with both PostgreSQL and SQLite paths.
+- Store marked chat IDs. Use `PeerId::bot_api_dialog_id` as in `ta-capture/src/mapping.rs` and `marked_peer_id` for JSON in `ta-messages/src/identity.rs`.
+- Convert times to UTC before dropping the zone. Use `ta_db::Stamp` for archive timestamps. See `ta-db/src/stamp.rs`. Apply the same conversions on insert and update.
+- `ta-db/src/schema.rs` accepts three-digit revisions from `001` through `HEAD`. Keep `HEAD` at `044` throughout 10.0.x. `scripts/prepare_viewer_rollback.py` requires that exact stamp. Never edit the stamp by hand.
+- **Every migration must be idempotent.** Update fresh SQL for both engines and `sql/columns.txt` in `ta-db`. Guard changes in `src/migrate.rs` by inspecting the schema. Cover both older archives and the separate `HEAD` path. Keep `V10_COLUMNS` in sync with `tests/parity.py`. See the [database checklist](docs/development.md#database-changes).
+- Test new archives, upgrades, repeat runs and rollback on SQLite and PostgreSQL.
 
 ---
 

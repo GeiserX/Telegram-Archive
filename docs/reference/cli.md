@@ -14,7 +14,7 @@ install -d "$prefix/bin" "$prefix/web"
 install -m 755 rust/target/release/telegram-archive \
   "$prefix/bin/archive-tg"
 ln -sf archive-tg "$prefix/bin/telegram-archive"
-cp -R telegram_archive/web/templates telegram_archive/web/static "$prefix/web/"
+cp -R web/templates web/static "$prefix/web/"
 "$prefix/bin/archive-tg" --help
 ```
 

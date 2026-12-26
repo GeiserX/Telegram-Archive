@@ -3,7 +3,7 @@ name: Lint
 on:
   push:
     branches: [main, master]
-    paths: ['telegram_archive/**', 'src/**', 'tests/**', 'scripts/**', '*.py', 'pyproject.toml', 'requirements*.txt', 'uv.lock', '.github/workflows/lint.yml']
+    paths: ['**/*.py', 'pyproject.toml', '.github/workflows/lint.yml']
   pull_request:
     # No paths filter: ruff is a required status check, so it must be able to run
     # on every PR (a docs- or compose-only PR would otherwise never satisfy it and
@@ -33,16 +33,13 @@ jobs:
         with:
           enable-cache: true
 
-      # Ruff's version is declared once, in uv.lock - an unpinned install lets
-      # an upstream release red every PR with no change to this repo.
-      - name: Install Ruff
-        run: uv sync --locked --extra dev --no-install-project
-
+      # An unpinned Ruff lets an upstream release red every PR with no change to
+      # this repo. Keep the version in step with .pre-commit-config.yaml.
       - name: Ruff check
-        run: uv run --no-sync ruff check .
+        run: uvx ruff@0.17.8 check .
 
       - name: Ruff format check
-        run: uv run --no-sync ruff format --check .
+        run: uvx ruff@0.17.8 format --check .
 
   pre-commit:
     runs-on: ubuntu-latest

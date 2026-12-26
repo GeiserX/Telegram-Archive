@@ -549,7 +549,9 @@ else:
         WHERE v.text IS NOT NULL ORDER BY v.id LIMIT 1""")[0]
     assert any(v["text"] == text for v in api(f"chats/{key}/messages/{ident}/versions"))
     assert get(f"/media/{ref}/{mid}_photo") == path.read_bytes()
-    assert b"<title>Archive-TG</title>" in get("/")
+    # 9.x has the old name, so this also proves which image answered.
+    title = b"<title>Telegram Archive</title>" if mode == "rollback" else b"<title>Archive-TG</title>"
+    assert title in get("/")
     assert get("/sw.js") and json.loads(get("/static/manifest.json"))["name"]
     assert json.loads(get("/static/i18n/en.json"))
 PY
@@ -771,7 +773,7 @@ if [[ ${1:-} == --rollback ]]; then
         compare_inventory "$2"
         run "$BACKUP-rollback" python -m telegram_archive stats | grep -E '^Total messages: +409$'
         compare_inventory "$2"
-        check_viewer "$VIEWER-rollback" normal
+        check_viewer "$VIEWER-rollback" rollback
         compare_inventory "$2"
     }
 

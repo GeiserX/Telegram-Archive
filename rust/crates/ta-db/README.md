@@ -92,10 +92,12 @@ with an optional `+asyncpg` suffix and SQLx connection parameters.
 ## Verification
 
 Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
-`cargo test` in this crate. Run `python tests/parity.py` with the repository
-test dependencies, PostgreSQL tools and `pg_trgm` installed. It creates an
+`cargo test` in this crate. `tests/parity.py` compares the migrations with
+Python 9.14.2. Set `TA_PYTHON_REFERENCE` to a checkout of that release and run
+it with that checkout's Python environment, PostgreSQL tools and `pg_trgm`.
+`.github/workflows/rust.yml` has the exact steps. It creates an
 isolated socket-only cluster and temporary SQLite files, runs the otherwise
-ignored Rust fixture test, compares against the repository's ORM and Alembic
+ignored Rust fixture test, compares against the 9.14.2 ORM and Alembic
 schema snapshots, verifies synthetic rows and reopens results in Python.
 The fixtures cover fresh creation, ORM-only and Alembic head archives, all
 stamped revisions through `021`, every inferred rung from `002` to `018`,
