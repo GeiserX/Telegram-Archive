@@ -1,1 +1,0 @@
-- Show completed transcripts on surviving voice notes after duplicate audio cleanup. A deleted twin must match the same account, chat, message and audio.

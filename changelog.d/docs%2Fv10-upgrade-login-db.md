@@ -1,1 +1,0 @@
-- Explain how to upgrade 9.14.2 in place, rehearse on a separate copy and restore the archive and Telegram logins.

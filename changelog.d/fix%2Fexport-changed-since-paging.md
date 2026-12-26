@@ -1,1 +1,0 @@
-- `export --changed-since` and `export-chat --changed-since` now select qualifying message keys once per export snapshot and page through them with bounded primary-key lookups, keeping per-page cost flat as the change set grows on both SQLite and PostgreSQL.

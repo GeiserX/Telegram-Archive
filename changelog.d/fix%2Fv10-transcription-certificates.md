@@ -1,1 +1,0 @@
-- Transcription uses the certificates in `SSL_CERT_FILE` again, as in 9.x. 10.0 ignored the setting, so a transcription server with its own certificate authority was refused. A file that cannot be used gives a warning that names the setting.

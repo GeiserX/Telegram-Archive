@@ -1,1 +1,0 @@
-- Record the configuration, packaging and upgrade decisions for v10.0.0.

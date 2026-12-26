@@ -1,1 +1,0 @@
-- Check that the v10 compose file and env examples keep Telegram settings away from the viewer.

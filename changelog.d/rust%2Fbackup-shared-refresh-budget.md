@@ -1,1 +1,0 @@
-- A media file that lands shorter on disk than its declared size uses the `MEDIA_REFRESH_MAX_ATTEMPTS` attempts, as 9.x does. A history sweep no longer adds three attempts of its own.

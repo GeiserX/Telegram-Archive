@@ -1,1 +1,0 @@
-- The upgrade guide now says how to get past a missing role in the rehearsal restore, and shows the query for the PostgreSQL schema and search path. `archive-tg --help` now lists `config` and `viewer`, and `archive-tg migrate --help` lists `--status`.

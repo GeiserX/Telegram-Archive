@@ -1,1 +1,0 @@
-- Without `TZ`, `SCHEDULE` and `status` now follow the rules in `/etc/localtime`, as in 9.x. A container with the host's file mounted ran the schedule in UTC. `TZ` can also be the full path of a zone file. A line at the start names the offset in use.
