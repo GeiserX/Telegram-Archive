@@ -2909,6 +2909,7 @@ async def login(request: Request):
 
     # 1. Check DB viewer accounts first
     _db_reachable = True
+    viewer = None
     if db:
         try:
             viewer = await db.get_viewer_by_username(username)
@@ -2996,6 +2997,11 @@ async def login(request: Request):
     # Failed login — if DB was unreachable, viewer accounts couldn't be checked
     if not _db_reachable:
         raise HTTPException(status_code=503, detail="Database temporarily unavailable, please try again later")
+
+    # Without an active viewer of this name nothing was hashed yet. Do the same
+    # work, or the response time would tell which names exist.
+    if not (viewer and viewer["is_active"]):
+        await asyncio.to_thread(_verify_password, password, "", "")
 
     try:
         if db:
