@@ -27,9 +27,10 @@ on:
 permissions:
   contents: read
 
+# Only pull request runs are cancelled. A manual run may be publishing.
 concurrency:
   group: rust-images-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.version }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -38,6 +39,7 @@ defaults:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require an RC version for manual runs
         env:
@@ -61,6 +63,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: validate
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,6 +89,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     env:
       ARCH: ${{ matrix.arch }}
       BACKUP: localhost/telegram-archive:${{ matrix.arch }}
@@ -150,6 +154,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     needs: [test, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       VERSION: ${{ inputs.version }}
     steps:
