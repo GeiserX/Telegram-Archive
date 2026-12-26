@@ -269,7 +269,7 @@ def gaps(seen, passed, self_check, completed=()):
 
 
 def run(root, candidate, full, verbose):
-    static = Path("telegram_archive/web/static")
+    static = Path("web/static")
     assets = {
         str(path.relative_to(static)) for path in static.rglob("*") if path.is_file() and not path.name.startswith(".")
     }

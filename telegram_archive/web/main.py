@@ -1779,8 +1779,9 @@ async def serve_service_worker():
     return FileResponse(sw_path, media_type="application/javascript", headers={"Service-Worker-Allowed": "/"})
 
 
-# Mount static directory (no auth needed for CSS/JS/icons)
-if static_dir.exists():
+# Mount static directory (no auth needed for CSS/JS/icons). On Windows,
+# git can write the link to web/static as a text file, which cannot be mounted.
+if static_dir.is_dir():
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 # Media is served via authenticated endpoint below (not StaticFiles)

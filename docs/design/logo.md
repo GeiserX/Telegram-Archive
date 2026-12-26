@@ -117,7 +117,7 @@ These reviews are our own reading of the guideline. They do not tell us what App
 In this repository:
 
 - `docs/images/logo.svg`, `docs/images/icon.svg` and `docs/images/banner.svg`
-- `telegram_archive/web/static/favicon.ico`, `apple-touch-icon.png`, `icon-192.png` and `icon-512.png`
+- `web/static/favicon.ico`, `apple-touch-icon.png`, `icon-192.png` and `icon-512.png`
 - A small-size drawing of the mark with a heavier outline, for the favicon
 - `docs/stylesheets/theme.css`, if the accent changes to teal
 

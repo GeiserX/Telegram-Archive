@@ -369,7 +369,7 @@ Theme ids must be 3 to 16 lowercase letters, because `_sanitize_theme_slug` in [
 
 ## Implementation plan
 
-Each phase is one pull request. Phases 1 and 2 give most of the visible change. Almost everything lives in [`telegram_archive/web/templates/index.html`](../../telegram_archive/web/templates/index.html). That file holds the style block at lines 46 to 894, the Tailwind config at 895 to 945, the boot script at 20 to 35, the template and the app script.
+Each phase is one pull request. Phases 1 and 2 give most of the visible change. Almost everything lives in [`web/templates/index.html`](../../web/templates/index.html). That file holds the style block at lines 46 to 894, the Tailwind config at 895 to 945, the boot script at 20 to 35, the template and the app script.
 
 ### Phase 1: tokens
 
@@ -386,7 +386,7 @@ No visible change on Slate. The goal is that every colour comes from a variable.
 - Add `system`, `telegram`, `iosnight`, `minimal` and `graphite`, and retune `slate`, `night`, `day` and `paper`.
 - Update `KNOWN_THEMES` at line 31 and `viewerThemes` near line 5381 together, with new swatch dots and a "Match system" row. The boot script falls back to `system` and listens to `prefers-color-scheme` changes.
 - Update `<meta name="theme-color">` from the theme's panel colour on every change.
-- Ship the default pattern and gradient as a static file in [`telegram_archive/web/static/`](../../telegram_archive/web/static/). `VIEWER_CHAT_BACKGROUND` still replaces it. Its injection sits in `telegram_archive/web/main.py` near lines 740 to 760.
+- Ship the default pattern and gradient as a static file in [`web/static/`](../../web/static/). `VIEWER_CHAT_BACKGROUND` still replaces it. Its injection sits in `telegram_archive/web/main.py` near lines 740 to 760.
 - Update the theme table and the default in [`docs/viewer/themes.md`](../viewer/themes.md), with new screenshots in [`docs/images/screenshots/`](../images/screenshots/). Update the `VIEWER_DEFAULT_THEME` row in [`docs/reference/environment-variables.md`](../reference/environment-variables.md).
 
 ### Phase 3: structure in CSS and the template

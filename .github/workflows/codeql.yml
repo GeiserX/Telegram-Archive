@@ -55,7 +55,7 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4.39.6
         with:
-          # Covers the viewer SPA (the script blocks in telegram_archive/web/templates) and
+          # Covers the viewer SPA (the script blocks in web/templates) and
           # the service worker, where archived message text is rendered.
           languages: javascript-typescript
 

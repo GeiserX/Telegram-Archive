@@ -6,8 +6,8 @@ on:
   pull_request:
     paths:
       - 'rust/**'
-      - 'telegram_archive/web/templates/**'
-      - 'telegram_archive/web/static/**'
+      - 'web/templates/**'
+      - 'web/static/**'
       - 'pyproject.toml'
       - 'README.md'
       - 'LICENSE'
@@ -17,8 +17,8 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
-      - 'telegram_archive/web/templates/**'
-      - 'telegram_archive/web/static/**'
+      - 'web/templates/**'
+      - 'web/static/**'
       - 'pyproject.toml'
       - 'README.md'
       - 'LICENSE'

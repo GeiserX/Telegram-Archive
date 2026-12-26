@@ -8,6 +8,7 @@ on:
     paths:
       - 'rust/**'
       - 'telegram_archive/**'
+      - 'web/**'
       - '.env.example'
       - 'telegram.env.example'
       - 'docker-compose.yml'

@@ -3,6 +3,7 @@
 
 # Core application
 /telegram_archive/ @GeiserX
+/web/ @GeiserX
 /src/ @GeiserX
 
 # Infrastructure and CI

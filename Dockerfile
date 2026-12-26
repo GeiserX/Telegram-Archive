@@ -45,6 +45,8 @@ COPY --from=python-builder /app/.venv /app/.venv
 
 # Copy application code
 COPY telegram_archive/ ./telegram_archive/
+# telegram_archive/web/{templates,static} are links to these.
+COPY web/ ./web/
 # The old package name, so compose files that run "python -m src ..." keep working.
 COPY src/ ./src/
 COPY scripts/ ./scripts/
@@ -123,6 +125,8 @@ COPY telegram_archive/message_utils.py ./telegram_archive/
 COPY telegram_archive/transcription_contract.py ./telegram_archive/
 COPY telegram_archive/db/ ./telegram_archive/db/
 COPY telegram_archive/web/ ./telegram_archive/web/
+# telegram_archive/web/{templates,static} are links to these.
+COPY web/ ./web/
 # The old package name, so a compose file that runs "uvicorn src.web.main:app" keeps working.
 COPY src/ ./src/
 # Wallpapers used to be mounted at /app/src/web/static/<file>. Keep that path
@@ -193,8 +197,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl jq \
     && mkdir -p /app/src/web \
     && ln -s /app/telegram_archive/web/static /app/src/web/static
 # Keep root ownership and allow UID 1000 to read assets from a private checkout.
-COPY --chmod=u=rwX,go=rX telegram_archive/web/templates/ telegram_archive/web/templates/
-COPY --chmod=u=rwX,go=rX telegram_archive/web/static/ telegram_archive/web/static/
+COPY --chmod=u=rwX,go=rX web/templates/ telegram_archive/web/templates/
+COPY --chmod=u=rwX,go=rX web/static/ telegram_archive/web/static/
 COPY --from=builder --chmod=755 /build/rust/target/release/telegram-archive /usr/local/bin/
 
 COPY --chmod=755 rust/docker/start-viewer.sh /usr/local/bin/start-viewer
