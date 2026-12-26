@@ -1,2 +1,0 @@
-- A backup, scheduler or listener refused because another process holds the account's session says so and points a standalone listener at the schedule command.
-- An account folder on a file system that cannot lock files no longer stops the run. It logs one warning that names the folder, then runs without the store lock, as 9.x does. Then nothing stops a second process, so run only one. A store another process holds still stops the run, and so does any other lock error.

@@ -1,1 +1,0 @@
-- Compare the Rust writer with Python on synthetic histories and parse Telegram Desktop JSON archives.

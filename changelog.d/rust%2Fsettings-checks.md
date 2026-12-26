@@ -1,1 +1,0 @@
-- Check upgrade diagnostics and read-only schema status against isolated fixtures.

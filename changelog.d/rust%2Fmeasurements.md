@@ -1,1 +1,0 @@
-- Compare viewer startup, reads, replay duration and peak memory on local fixtures.

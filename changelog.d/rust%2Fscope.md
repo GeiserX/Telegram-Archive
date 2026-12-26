@@ -1,1 +1,0 @@
-- Test account and chat access rules for the Rust viewer, including separate private conversations and restricted copies of shared groups.

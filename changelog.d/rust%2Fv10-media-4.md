@@ -1,1 +1,0 @@
-- Pending downloads now complete cut files in place when the original bytes match the start of the download. This also repairs every chat link to the same shared file.

@@ -1,1 +1,0 @@
-- Release idle SQLite readers before upgrading a legacy archive in WAL mode.

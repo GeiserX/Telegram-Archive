@@ -1,1 +1,0 @@
-- Capture new history and reconcile older edits and confirmed removals on the same account.

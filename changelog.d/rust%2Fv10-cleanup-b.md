@@ -1,1 +1,0 @@
-- Docs explain how the optional Open and Show in folder commands receive file paths through `TA_OPEN_PATH`, `TA_OPEN_DIR` and `TA_OPEN_FILENAME`.
