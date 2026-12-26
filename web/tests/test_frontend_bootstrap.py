@@ -4611,10 +4611,15 @@ console.log(JSON.stringify({{ rendered }}))
         body = body[: body.index("\n}\n")]
         classes = {class_name for class_name, _ in _SERVER_WORDING.values()}
         self.assertEqual(set(re.findall(r'"(MessageAction[A-Za-z]+)"', body)), classes)
-        # And every sentence, the two self-inflicted variants included.
-        sentences = {sentence for _, sentence in _SERVER_WORDING.values()} | {_SERVER_JOINED_SELF, _SERVER_LEFT}
-        written = {text.replace('\\"', '"') for text in re.findall(r'format!\("((?:[^"\\]|\\.)*)"\)', body)}
-        self.assertEqual(written, sentences)
+        # And every sentence under its own action and condition, so two swapped
+        # sentences fail too. The two self-inflicted variants are included.
+        expected = {(class_name, ""): sentence for class_name, sentence in _SERVER_WORDING.values()}
+        expected["MessageActionChatAddUser", "affected_joined_self"] = _SERVER_JOINED_SELF
+        expected["MessageActionChatDeleteUser", "affected_left"] = _SERVER_LEFT
+        arms = re.findall(r'"(MessageAction[A-Za-z]+)"(?: if ([^=]+?))? => format!\("((?:[^"\\]|\\.)*)"\)', body)
+        written = {(class_name, condition): text.replace('\\"', '"') for class_name, condition, text in arms}
+        self.assertEqual(written, expected)
+        self.assertEqual(len(arms), len(expected))
         for action_type, (class_name, _) in _SERVER_WORDING.items():
             snake = re.sub(r"(?<!^)(?=[A-Z])", "_", class_name.removeprefix("MessageAction")).lower()
             self.assertEqual(action_type, snake)
