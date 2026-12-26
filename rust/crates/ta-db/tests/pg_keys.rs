@@ -185,8 +185,67 @@ async fn folder_refs_need_the_owner_and_bad_refs_are_repaired(dir: &str) {
     .unwrap();
     let error = dml.migrate().await.unwrap_err();
     assert_eq!(error, Error::FolderRefNotOwner);
-    assert!(error.to_string().contains("OWNER TO"), "{error}");
+    // One round is enough: the text names both tables and the schema right,
+    // which PostgreSQL wants first when no superuser runs the commands.
+    let text = error.to_string();
+    let at = [
+        "GRANT CREATE ON SCHEMA",
+        "ALTER TABLE chat_folders OWNER TO",
+        "ALTER TABLE media_transcripts OWNER TO",
+    ]
+    .map(|part| text.find(part));
+    assert!(at[0].is_some() && at.is_sorted(), "{text}");
+    let index = "SELECT count(*) FROM pg_class WHERE relname='ix_media_transcripts_event_at'";
+    let step = async |sql: &'static str| {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        let migrated = dml.migrate_report().await.unwrap();
+        (migrated.rights.is_some(), migrated.warning())
+    };
+    let skipped = "skipping 1 optional index; queries on the change feed will be slower (ix_media_transcripts_event_at)";
+    let table = "ALTER TABLE media_transcripts OWNER TO <this role>";
+    let grant = "GRANT CREATE ON SCHEMA public TO <this role>";
+    let (named, warning) = step(
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC; ALTER TABLE chat_folders OWNER TO folder_dml",
+    )
+    .await;
+    let warning = warning.unwrap();
+    assert!(named && warning.contains(skipped), "{warning}");
+    assert!(
+        warning.contains("does not own the table media_transcripts"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains(&format!("{grant} and then {table}")),
+        "{warning}"
+    );
+    // A read-only session keeps its own text, whatever the role owns.
+    let options = ta_db::postgres_options(&format!(
+        "postgresql+asyncpg:///{name}?host={dir}&user=folder_dml"
+    ))
+    .unwrap()
+    .options([("default_transaction_read_only", "on")]);
+    let reader = Database::Postgres(sqlx::PgPool::connect_with(options).await.unwrap());
+    let report = reader.migrate_report().await.unwrap();
+    assert_eq!(
+        report.warning(),
+        Some(format!("read-only archive: {skipped}"))
+    );
+    reader.close().await;
+    let (_, warning) = step("ALTER TABLE media_transcripts OWNER TO folder_dml").await;
+    let warning = warning.unwrap();
+    assert!(warning.contains(&format!("Run {grant}")), "{warning}");
+    assert!(!warning.contains("ALTER TABLE"), "{warning}");
+    assert_eq!(count(&pool, index).await, 0);
+    assert_eq!(
+        step("GRANT CREATE ON SCHEMA public TO folder_dml").await,
+        (false, None)
+    );
+    assert_eq!(count(&pool, index).await, 1);
     dml.close().await;
+    sqlx::raw_sql("ALTER TABLE chat_folders DROP COLUMN ref")
+        .execute(&pool)
+        .await
+        .unwrap();
     let has_ref = "SELECT count(*) FROM information_schema.columns
         WHERE table_name='chat_folders' AND column_name='ref'";
     assert_eq!(count(&pool, has_ref).await, 0);

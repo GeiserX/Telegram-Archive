@@ -2,8 +2,8 @@
 //! a disk that has neither a rename without replace nor hard links, such as
 //! some FUSE mounts and network shares.
 use std::{
-    io,
-    path::Path,
+    fmt, io,
+    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
 use tempfile::{PathPersistError, TempPath};
@@ -32,6 +32,70 @@ pub fn refused(e: &io::Error) -> bool {
     #[cfg(not(any(unix, windows)))]
     let known = false;
     known || e.kind() == io::ErrorKind::Unsupported
+}
+
+/// The system refused access to a folder of the archive or to a file in it.
+/// [denied] puts it into an [io::Error], so the kind stays as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Denied(PathBuf);
+
+impl Denied {
+    pub fn of(e: &io::Error) -> Option<Self> {
+        e.get_ref()?.downcast_ref().cloned()
+    }
+}
+
+impl From<Denied> for io::Error {
+    fn from(e: Denied) -> Self {
+        Self::new(io::ErrorKind::PermissionDenied, e)
+    }
+}
+
+impl std::error::Error for Denied {}
+
+/// For the log: never a file name, and never the chat id that names a folder.
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+        // A download is staged in a folder of its own inside the chat folder.
+        let staged = name(&self.0).is_some_and(|n| n.starts_with(".download-"));
+        let dir = self.0.parent().filter(|_| staged).unwrap_or(&self.0);
+        let (inside, folder) = match dir.parent() {
+            Some(parent)
+                if name(dir).is_some_and(|n| n.parse::<i64>().is_ok())
+                    && name(parent).as_deref() != Some("_shared") =>
+            {
+                ("a folder in ", parent)
+            }
+            _ => ("", dir),
+        };
+        write!(
+            f,
+            "I/O error (PermissionDenied) in {inside}{}. ",
+            folder.display()
+        )?;
+        #[cfg(unix)]
+        write!(
+            f,
+            "This program runs as UID {}, and that user",
+            rustix::process::geteuid().as_raw()
+        )?;
+        #[cfg(not(unix))]
+        f.write_str("The user this program runs as")?;
+        f.write_str(" must be able to read and write this folder and its files.")
+    }
+}
+
+/// Name the folder in an error of the system about `dir` or a file in it.
+/// Where `dir` is not there or not reachable, the nearest folder above it
+/// refused. A bare kind is a check of our own and stays as it is.
+pub fn denied(dir: &Path, e: io::Error) -> io::Error {
+    let ours = e.raw_os_error().is_none() && e.get_ref().is_none();
+    if e.kind() != io::ErrorKind::PermissionDenied || ours || Denied::of(&e).is_some() {
+        return e;
+    }
+    let folder = dir.ancestors().find(|d| d.is_dir()).unwrap_or(dir);
+    Denied(folder.to_owned()).into()
 }
 
 /// A staged file for the archive. It gets the mode of any new file, 0666 less
@@ -291,6 +355,66 @@ mod tests {
         assert_eq!(error.kind(), denied);
         assert_eq!(names(&locked), [""; 0]);
         assert_eq!(names(root.path()), ["from", "locked"]);
+    }
+
+    #[test]
+    fn a_refused_folder_is_named_without_a_file_or_a_chat() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for dir in [
+            "-1001234567890/.download-x.part",
+            "_shared/12",
+            "_shared/ab",
+            "_shared/.download-x.part",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let system = || io::Error::new(io::ErrorKind::PermissionDenied, "the system");
+        #[cfg(unix)]
+        let who = format!(
+            "This program runs as UID {}, and that user",
+            rustix::process::geteuid().as_raw()
+        );
+        #[cfg(not(unix))]
+        let who = "The user this program runs as";
+        let shown = root.display();
+        let shared = root.join("_shared");
+        for (dir, place) in [
+            ("_shared", format!("{}", shared.display())),
+            ("_shared/12", format!("{}", shared.join("12").display())),
+            ("_shared/ab", format!("{}", shared.join("ab").display())),
+            // A folder that is not there yet: the one above refused it.
+            ("_shared/cd", format!("{}", shared.display())),
+            ("7", format!("{shown}")),
+            ("-1001234567890", format!("a folder in {shown}")),
+            (
+                "-1001234567890/.download-x.part",
+                format!("a folder in {shown}"),
+            ),
+            ("_shared/.download-x.part", format!("{}", shared.display())),
+        ] {
+            // One part at a time, so that Windows shows its own separator.
+            let path = dir
+                .split('/')
+                .fold(root.to_path_buf(), |p, part| p.join(part));
+            let error = denied(&path, system());
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            // The first folder named stays.
+            let error = denied(root, error);
+            assert_eq!(
+                Denied::of(&error).unwrap().to_string(),
+                format!(
+                    "I/O error (PermissionDenied) in {place}. {who} must be able to read and write this folder and its files."
+                )
+            );
+        }
+        // Another failure, and a check of our own, stay as they are.
+        for error in [
+            io::Error::new(io::ErrorKind::StorageFull, "the system"),
+            io::ErrorKind::PermissionDenied.into(),
+        ] {
+            assert_eq!(Denied::of(&denied(root, error)), None);
+        }
     }
 
     #[cfg(unix)]

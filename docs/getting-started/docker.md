@@ -77,7 +77,7 @@ docker compose run --rm --no-deps telegram-backup config check
 docker compose run --rm --no-deps telegram-viewer config check
 ```
 
-Resolve errors before continuing. The viewer cannot check the database location against the backup until the first run.
+Resolve errors before continuing. The viewer check compares its database settings with those of the last backup, so it cannot confirm them before the first backup. With PostgreSQL it does not connect to the server, and it shows a notice when the settings match.
 
 ### 4. Log in to Telegram
 
@@ -162,7 +162,7 @@ The three commented-out services are:
 - An akou server for voice transcription. See [Voice transcription](../configuration/transcription.md).
 - A second viewer limited to a few chats with `DISPLAY_CHAT_IDS`. See [Logins, viewer accounts and share links](../viewer/access.md).
 
-Enabling PostgreSQL also means uncommenting the `volumes: postgres_data:` block at the end of the file.
+Enabling PostgreSQL also means uncommenting the `volumes: postgres_data:` block at the end of the file. Leave the `secrets:` lines in both services commented, unless you also uncomment the `secrets:` block at the end. Without that block, Compose refuses the file.
 
 ??? example "The stock docker-compose.yml"
 

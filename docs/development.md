@@ -31,20 +31,82 @@ This page explains how to send a change to Archive-TG: the two project rules, lo
 
 ## Set up a checkout
 
-You need [uv](https://docs.astral.sh/uv/) and Python 3.14 or newer.
+The 10.x program is written in Rust and lives in `rust/`. The web interface in `telegram_archive/web/` is shared: the Rust viewer serves the same files. The Python code in `telegram_archive/` is the 9.x program. On `main` it stays as the reference that the comparison tests check 10.x against.
 
 A fork keeps its name when the upstream repository is renamed. If your fork is still called `Telegram-Archive`, use that name in the commands below, or rename the fork first.
 
 ```bash
 git clone https://github.com/YOUR_USERNAME/Archive-TG.git
 cd Archive-TG
+```
+
+New features and fixes for 10.x go into the Rust workspace, or into `telegram_archive/web/` for the interface. A critical or security fix for 9.x goes to the `release/9.x` branch, as the [security policy](https://github.com/GeiserX/Archive-TG/blob/main/SECURITY.md) says.
+
+## Rust: the 10.x program { #rust }
+
+You need:
+
+- The newest stable Rust, with `clippy` and `rustfmt`. The repository pins no version, and CI installs the newest stable release on every run. Run `rustup update stable` when CI reports a lint that you do not see.
+- CMake and a C compiler, for the libraries that the build compiles.
+- `ffmpeg` and `ffprobe` on the `PATH`, for the media tests and the demo archive.
+
+### Build and run
+
+Run these commands from the root of the repository. They make a demo archive with invented chats and open it in the viewer. They need no Telegram account.
+
+```bash
+cargo build --locked --manifest-path rust/Cargo.toml --bin telegram-archive --bin generate-dummy-db
+rust/target/debug/generate-dummy-db --data-dir ./demo-data
+BACKUP_PATH="$PWD/demo-data/backups" VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000 \
+  VIEWER_USERNAME=admin VIEWER_PASSWORD='choose-a-long-password' \
+  VIEWER_WEB_DIR="$PWD/telegram_archive/web" \
+  rust/target/debug/telegram-archive viewer
+```
+
+Open <http://127.0.0.1:8000/> and sign in. Stop the viewer with Ctrl+C. The program is the same one that the packages install as `archive-tg`.
+
+To back up a real account, copy `.env.example` to `.env`, fill in the Telegram API credentials and use a data folder of its own. The program reads `.env` from the current directory.
+
+```bash
+rust/target/debug/telegram-archive --data-dir ./data migrate
+rust/target/debug/telegram-archive --data-dir ./data auth
+rust/target/debug/telegram-archive --data-dir ./data backup
+```
+
+### Test and lint { #rust-tests }
+
+CI runs these commands on Linux. Run them in the `rust` folder before you open a pull request:
+
+```bash
+cd rust
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --no-fail-fast
+```
+
+The database and media tests need PostgreSQL. `ci/integration.sh` starts a private server that listens only on a local socket, runs the tests and removes it. It needs `initdb` and `pg_ctl` on the `PATH`.
+
+```bash
+bash ci/integration.sh
+cd ..
+```
+
+A second CI job checks, lints and tests the workspace on Windows. The [workspace README](https://github.com/GeiserX/Archive-TG/blob/main/rust/README.md) describes the comparison of search queries with Python.
+
+Commit `rust/Cargo.lock` when a dependency changes. CI and the published 10.x images build with `--locked`, so they use the versions in that file. The images hold the native program and no Python.
+
+## Python: 9.x and the comparison tests { #python }
+
+You need [uv](https://docs.astral.sh/uv/) and Python 3.14 or newer. The Python tests are required on every pull request, so set this up also when you change only the viewer's web files or the docs.
+
+```bash
 uv sync --locked --extra dev
 source .venv/bin/activate
 pre-commit install
 cp .env.example .env
 ```
 
-`uv sync --locked` creates `.venv` from the committed `uv.lock`. CI and the published images install from the same lockfile, so your checkout runs the same dependency versions. Fill in the Telegram API credentials in `.env` only when you test the backup against Telegram. The test suite does not need them.
+`uv sync --locked` creates `.venv` from the committed `uv.lock`. CI and the published 9.x images install from the same lockfile, so your checkout runs the same dependency versions. Fill in the Telegram API credentials in `.env` only when you test the backup against Telegram. The test suite does not need them.
 
 The `dev` extra adds these tools:
 
@@ -53,24 +115,24 @@ The `dev` extra adds these tools:
 | pytest | 9.0 or newer | The test suite, which needs the built-in `subtests` fixture |
 | pytest-asyncio | 0.26.0 or newer | Async tests, with `asyncio_mode = auto` |
 | pytest-cov | 7.1.0 or newer | Coverage reports |
-| ruff | 0.16.8, pinned | Linting and formatting |
+| ruff | 0.17.8, pinned | Linting and formatting |
 | pre-commit | 4.5.1 or newer | The commit hooks |
 
-When you add a runtime dependency, add it to `[project] dependencies` in `pyproject.toml` and run `uv lock`. If the viewer needs it too, add the same requirement string, character for character, to the `viewer-runtime` dependency group. That group is the only set installed into the viewer image, and a test fails when its entries drift from the main list.
+When you add a runtime dependency, add it to `[project] dependencies` in `pyproject.toml` and run `uv lock`. If the viewer needs it too, add the same requirement string, character for character, to the `viewer-runtime` dependency group. That group is the only set installed into the 9.x viewer image, and a test fails when its entries drift from the main list.
 
-New code goes in the `telegram_archive` package. `src/` is the package's old name. The Docker images keep it so older compose files still work. It is not in the wheel. Put nothing new there.
+New Python code goes in the `telegram_archive` package. `src/` is the package's old name. The Docker images keep it so older compose files still work. It is not in the wheel. Put nothing new there.
 
-## Run the backup and the viewer from a checkout
+### Run 9.x from a checkout
 
 Run the backup with a local data directory. Migrate first, then log in, then start a backup:
 
 ```bash
-archive-tg --data-dir ./data migrate
-archive-tg --data-dir ./data auth
-archive-tg --data-dir ./data backup
+python -m telegram_archive --data-dir ./data migrate
+python -m telegram_archive --data-dir ./data auth
+python -m telegram_archive --data-dir ./data backup
 ```
 
-Use `schedule` instead of `backup` to run on the cron schedule. `python -m telegram_archive` works the same as `telegram-archive`. Without `--data-dir` or `BACKUP_PATH`, the commands use `/data`. Settings already exported in the shell win over the `.env` file at the repository root. `config check` and the viewer do not read `--data-dir`, so set `BACKUP_PATH` to the same folder for them.
+Use `schedule` instead of `backup` to run on the cron schedule. Without `--data-dir` or `BACKUP_PATH`, the commands use `/data`. Settings already exported in the shell win over the `.env` file at the repository root. `config check` and the viewer do not read `--data-dir`, so set `BACKUP_PATH` to the same folder for them.
 
 The viewer is a separate process:
 
@@ -85,7 +147,7 @@ Without `VIEWER_USERNAME` and `VIEWER_PASSWORD`, every request that needs a logi
 
 [Install from PyPI](getting-started/pip.md) explains the order of the first commands and the data directory layout in more detail.
 
-## Tests
+### Tests
 
 ```bash
 # Everything
@@ -100,7 +162,7 @@ python -m pytest tests/test_db_adapter.py -v
 
 Add a test with every change. A bug fix gets a test that fails without the fix. New database operations get tests for the data types they store.
 
-### SQLite and PostgreSQL
+#### SQLite and PostgreSQL
 
 Tests that use the `real_db` or `real_adapter` fixture run twice, once on a throwaway SQLite file and once on PostgreSQL. Use those fixtures for new database tests; a mocked manager never compiles the SQL. Without a PostgreSQL server, the PostgreSQL leg is skipped with `no PostgreSQL server reachable`. That is fine for a quick local run, but CI fails the job when that message appears.
 
@@ -121,15 +183,15 @@ The suite connects to the server in that URL but never touches the database name
 
 Use `TEST_POSTGRES_URL`, not `DATABASE_URL`. When `TEST_POSTGRES_URL` is unset, the suite falls back to `DATABASE_URL`. That variable also points the application at an archive. Exporting it therefore repoints every test that builds a database manager without its own settings.
 
-### ffmpeg
+#### ffmpeg
 
 The tests for video thumbnails and the transcription audio check need `ffmpeg` and `ffprobe` on the `PATH`. Without them those tests are skipped locally. CI installs ffmpeg and fails the job if they are skipped.
 
-### Coverage
+#### Coverage
 
 Codecov checks coverage on every pull request. The project target is 90% with a 2% threshold, and the patch target is 90% with a 5% threshold. Codecov does not count the tests themselves.
 
-## Lint and format
+### Lint and format
 
 [Ruff](https://docs.astral.sh/ruff/) does both. The line length is 120, the target is Python 3.14, and strings use double quotes.
 
@@ -157,18 +219,18 @@ The hooks:
 
 None of the fixing hooks touch `telegram_archive/web/static/vendor/`. Those vendored files are checked against a sha256 manifest, and any edit breaks it. A vendored file with no licence header ships its licence notice beside it, recorded in the manifest like the file itself: lottie-web's MIT notice is `lottie-web-5.13.0.LICENSE.md`. The Ruff hook version in `.pre-commit-config.yaml` can lag behind the Ruff pin in `pyproject.toml`. When they differ, the version the `ruff` CI job runs is the one that counts. When you change the Ruff pin, change the hook version to match.
 
-## Database changes
+### Database changes
 
-A schema change needs an Alembic migration. Create it from the checkout:
+10.0.x keeps the schema at revision 044. A schema change therefore cannot go into a 10.0.x release. In the Python code, a schema change needs an Alembic migration. Create it from the checkout:
 
 ```bash
-alembic -c telegram_archive/alembic.ini revision --rev-id 039 -m "add something"
-archive-tg --data-dir ./data migrate
+alembic -c telegram_archive/alembic.ini revision --rev-id 045 -m "add something"
+python -m telegram_archive --data-dir ./data migrate
 ```
 
 `migrate` runs `alembic upgrade head` against the `./data` directory from the earlier section. A bare `alembic upgrade head` reads `BACKUP_PATH` from `.env`, which points at `/data/backups`.
 
-Alembic puts the time of day in the new file's name. Rename the file to the pattern the existing revisions use, such as `YYYYMMDD_039_add_something.py`.
+Alembic puts the time of day in the new file's name. Rename the file to the pattern the existing revisions use, such as `YYYYMMDD_045_add_something.py`.
 
 Revision ids are three-digit numbers in sequence, so pass the next one with `--rev-id` instead of taking the random id Alembic would generate. A new migration must also run safely on a database whose schema already has its change, because some databases are built without migration history. Guard each step by inspecting the table first. See [Migrations](configuration/database.md#migrations) for how the images run them.
 
@@ -192,7 +254,7 @@ python -m zensical build --clean --strict   # what CI runs, then:
 python -I .github/scripts/site-check.py site
 ```
 
-The strict build fails on a broken link, a missing anchor or a missing snippet include. `site-check.py` fails on what the build lets through: a page in no nav entry, a nav entry for a missing file, a missing image, a link rooted at `/` and a raw `<title>` tag in a page.
+The strict build fails on a broken link, a missing anchor or a missing snippet include. `site-check.py` fails on what the build lets through: a page in no nav entry, a nav entry for a missing file, a missing image, a link rooted at `/`, a raw `<title>` tag in a page and a list item that Markdown left as text.
 
 - Every new page needs an entry in the `nav` list of `zensical.toml`.
 - Zensical builds every Markdown file under `docs/`. A file that must not become a page goes in `exclude_docs`.
@@ -233,18 +295,28 @@ The pull request template asks for:
 | Security checklist | No committed secrets, validated input, checked authentication and authorization |
 | Deployment notes | Anything an operator must do, such as an image rebuild |
 
-These checks must pass before a merge. They run on every pull request, whatever it touches:
+These four checks are required on `main`. They run on every pull request, whatever it touches:
 
 | Check | What it runs |
 | --- | --- |
-| Tests | The full suite on Python 3.14 with coverage, PostgreSQL 18 and ffmpeg. See [Tests](#tests) for the skip rules. |
-| Lint: ruff | `ruff check .` and `ruff format --check .` |
-| Lint: pre-commit | Every hook on every file, so a pull request from a fork cannot skip them |
-| CodeQL: Analyze | Static analysis of the Python package. This is a required check on `main`. |
-| CodeQL: Analyze JavaScript | Static analysis of the viewer's script blocks and service worker |
-| Package: wheel | Builds the sdist and wheel, runs `twine check --strict`, then installs the wheel in a clean environment and uses it |
+| Tests: `test` | The full Python suite on Python 3.14 with coverage, PostgreSQL 18 and ffmpeg. See [Tests](#tests) for the skip rules. |
+| Lint: `ruff` | `ruff check .` and `ruff format --check .` |
+| CodeQL: `Analyze` | Static analysis of the Python package |
+| Docs: `build (strict)` | The [strict docs build](#build-the-docs-locally) and the site check |
 
-A pull request that changes the docs also runs the [strict docs build](#build-the-docs-locally).
+These checks run on every pull request too. GitHub does not block a merge on them, but fix a red one:
+
+| Check | What it runs |
+| --- | --- |
+| Rust: `Rust workspace` | The commands in [Test and lint](#rust-tests), the PostgreSQL and FFmpeg tests, and the comparison of search queries with Python |
+| Rust: `Windows build` | Check, tests and Clippy on Windows |
+| Archive parity: `Archive comparisons and browser checks` | Compares 10.x with the Python program on the same archives, and opens the viewer in a browser |
+| Upgrade from released images: `Every released image upgrades` | Opens archives made by older released images with 10.x |
+| Lint: `pre-commit` | Every hook on every file, so a pull request from a fork cannot skip them |
+| CodeQL: `Analyze JavaScript` | Static analysis of the viewer's script blocks and service worker |
+| Package: `Python rollback package: wheel` | Builds the Python sdist and wheel, runs `twine check --strict`, then installs the wheel in a clean environment and uses it |
+
+Some pull requests start more checks, for example builds of the images or the native wheels when their files change.
 
 ## Issues and security
 
@@ -263,4 +335,4 @@ Remove names, chat titles and deployment details from logs before you paste them
 
 Before you request a feature, check the [roadmap](roadmap/index.md).
 
-Never report a security problem in a public issue. Use [GitHub Security Advisories](https://github.com/GeiserX/Archive-TG/security/advisories/new), or the email address in the [security policy](https://github.com/GeiserX/Archive-TG/blob/main/SECURITY.md). Only the latest release receives fixes.
+Never report a security problem in a public issue. Use [GitHub Security Advisories](https://github.com/GeiserX/Archive-TG/security/advisories/new), or the email address in the [security policy](https://github.com/GeiserX/Archive-TG/blob/main/SECURITY.md). 10.x gets every fix. 9.x gets critical and security fixes only. Versions below 9 are unsupported.

@@ -653,6 +653,7 @@ def test_a_session_that_ends_in_the_tab_reloads_the_page():
                 "const SESSION_END_RELOAD_GUARD_MS = 10000;",
                 "const SESSION_ENDED_NOTICE_KEY = 'session_ended_notice';",
                 "let signingOut = false;",
+                "let appGuardActive = false;",
                 "const t = key => key;",
                 "const loginError = { value: '' };",
                 "let clock = 1000000;",

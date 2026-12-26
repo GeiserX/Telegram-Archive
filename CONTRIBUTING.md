@@ -12,31 +12,37 @@ Thank you for considering contributing to Archive-TG!
    cd Archive-TG
    ```
 
-3. Install dependencies:
+The 10.x program is written in Rust, in `rust/`. The Python code in
+`telegram_archive/` is the 9.x program. On `main` it stays as the reference for
+the comparison tests, and `telegram_archive/web/` holds the web interface that
+both versions serve. The [development page](docs/development.md) has the full
+instructions, and says how to run a demo archive from a checkout.
 
-   ```bash
-   # uv creates .venv and installs the locked dependency set (Python 3.14)
-   uv sync --locked --extra dev
-   ```
+### Rust: the 10.x program
 
-4. Set up pre-commit hooks:
+Install the newest stable Rust with `clippy` and `rustfmt`, CMake, a C compiler
+and FFmpeg. CI also uses the newest stable Rust.
 
-   ```bash
-   pre-commit install
-   ```
+```bash
+cd rust
+cargo build --locked --bin telegram-archive
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --no-fail-fast
+cd ..
+```
 
-5. Copy the environment file:
+### Python: 9.x and the comparison tests
 
-   ```bash
-   cp .env.example .env
-   # Edit .env with your Telegram API credentials (for backup testing only)
-   ```
+The Python tests are a required check on every pull request.
 
-6. Run tests:
-
-   ```bash
-   python -m pytest tests/ -v
-   ```
+```bash
+# uv creates .venv and installs the locked dependency set (Python 3.14)
+uv sync --locked --extra dev
+source .venv/bin/activate
+pre-commit install
+python -m pytest tests/ -v
+```
 
 ## Development Workflow
 
@@ -68,10 +74,14 @@ Examples:
 
 1. Create a feature branch from `main` (the default branch)
 2. Make your changes
-3. Run tests: `python -m pytest tests/ -v`
-4. Run linting: `ruff check .`
-5. Run formatting: `ruff format --check .`
+3. For Rust changes, run the Rust commands above
+4. Run the Python tests: `python -m pytest tests/ -v`
+5. For Python changes, run `ruff check .` and `ruff format --check .`
 6. Submit a PR with a clear description using the PR template
+
+Four checks are required on `main`: `test`, `ruff`, `Analyze` and
+`build (strict)`. The Rust, comparison and upgrade checks also run on every pull
+request. See [the list of checks](docs/development.md#branches-commits-and-pull-requests).
 
 ### Release notes for parallel changes
 
@@ -92,13 +102,15 @@ only the versioned section in the changelog.
 
 ## Code Style
 
+For Rust, `cargo fmt` and `cargo clippy` with `-D warnings` decide. For Python:
+
 - Follow PEP 8 guidelines (enforced by Ruff)
 - Use type hints for function signatures
 - Prefer f-strings for string formatting
 - Write self-documenting code; add comments only for complex logic
 - Keep functions focused and testable
 
-### Linting and Formatting
+### Linting and Formatting Python
 
 We use [Ruff](https://docs.astral.sh/ruff/) for both linting and formatting:
 
@@ -118,7 +130,7 @@ ruff format .
 
 ## Data Consistency Rules
 
-When modifying database code, verify:
+When modifying the Python database code, verify:
 
 - All `chat_id` values use marked format (via `_get_marked_id()`)
 - All datetime values pass through `_strip_tz()` before DB operations
@@ -127,7 +139,7 @@ When modifying database code, verify:
 
 See the [AGENTS.md](AGENTS.md) for detailed consistency rules.
 
-## Testing
+## Testing the Python Code
 
 ```bash
 # Run all tests
@@ -150,7 +162,12 @@ python -m pytest tests/test_db_adapter.py -v
 ## Project Structure
 
 ```
-telegram_archive/       # The package (PyPI: telegram-archive)
+rust/                   # The 10.x program: a Cargo workspace
+├── crates/             # ta-cli builds the program, ta-viewer* the viewer, ta-backup and ta-listener the capture
+├── ci/                 # Scripts for the PostgreSQL and upgrade tests
+├── docker/             # Notes for the 10.x images
+└── parity/             # Comparisons with the Python program
+telegram_archive/       # The 9.x package, and the web interface of both versions
 ├── __init__.py         # Version and the lazy Python API
 ├── __main__.py         # Entry point
 ├── alembic.ini         # Migrations config: alembic -c telegram_archive/alembic.ini ...
@@ -164,8 +181,8 @@ telegram_archive/       # The package (PyPI: telegram-archive)
 │   └── session.py      # Database session management
 └── web/
     ├── main.py         # FastAPI application
-    ├── static/         # CSS, JS, images
-    └── templates/      # Jinja2 templates
+    ├── static/         # CSS, JS, images (10.x serves these too)
+    └── templates/      # The web interface (10.x serves it too)
 src/                    # Old package name, kept for Docker compose files; not in the wheel
 ```
 

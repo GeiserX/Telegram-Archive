@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use ta_backup::Document;
-use ta_media::download::{DownloadError, Publication};
+use ta_media::{
+    Denied, denied,
+    download::{DownloadError, Publication},
+};
 use ta_telegram::{Download, Error, tl::enums as e};
 use tokio::fs;
 
@@ -29,7 +32,8 @@ pub(super) struct File {
     pub bytes: i64,
 }
 
-/// Why a live download saved no file. No text here names a path or a chat.
+/// Why a live download saved no file. No text here names a chat, and the only
+/// path is that of a folder that refused access.
 #[derive(Debug, thiserror::Error)]
 pub enum Failure {
     #[error("Media download did not produce a file")]
@@ -38,6 +42,8 @@ pub enum Failure {
     Task,
     #[error("I/O error ({0:?})")]
     Io(std::io::ErrorKind),
+    #[error(transparent)]
+    Denied(Denied),
     #[error("{}", ta_capture::reason(.0))]
     Telegram(#[from] ta_telegram::Error),
     #[error(transparent)]
@@ -48,7 +54,7 @@ pub enum Failure {
 
 impl From<std::io::Error> for Failure {
     fn from(e: std::io::Error) -> Self {
-        Self::Io(e.kind())
+        Denied::of(&e).map_or(Self::Io(e.kind()), Self::Denied)
     }
 }
 
@@ -185,7 +191,9 @@ impl Attachment {
         let dir = place.config.base.media_path.join(chat.to_string());
         let path = dir.join(&self.name);
         let transfer = async {
-            fs::create_dir_all(&dir).await?;
+            fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| denied(&dir, e))?;
             // The chat folder may be a link to another disk, as 9.x allows.
             if !fs::metadata(&dir).await?.is_dir() {
                 return Err(Failure::from(std::io::Error::from(
@@ -225,11 +233,14 @@ impl Attachment {
             } else {
                 dir.clone()
             };
-            fs::create_dir_all(&staging).await?;
+            fs::create_dir_all(&staging)
+                .await
+                .map_err(|e| denied(&staging, e))?;
             let temp = tempfile::Builder::new()
                 .prefix(".download-")
                 .suffix(".part")
-                .tempdir_in(&staging)?;
+                .tempdir_in(&staging)
+                .map_err(|e| denied(&staging, e))?;
             let stage = temp.path().join("incoming");
             // As in 9.x, a file declared as 0 bytes is an empty file.
             // There is nothing to transfer, so Telegram is not asked.

@@ -143,6 +143,19 @@ NEW_VIEWER = {
 }
 
 
+def uncomment(compose: str, comment: str) -> str:
+    """Enable the commented block below each `comment`, up to the next line of prose."""
+    out, inside = [], False
+    for line in compose.splitlines():
+        code = re.fullmatch(r"( *)# ((?: *- | +|[a-z][\w-]*:(?: |$)).*)", line)
+        if inside and code:
+            line = code.group(1) + code.group(2)
+        elif not (inside and line.strip() == "#"):
+            inside = line.strip() == comment
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
 def render(
     dotenv: str = "",
     *,
@@ -307,6 +320,28 @@ class ComposeUpgradeTest(unittest.TestCase):
 
     def test_postgres_service(self):
         self.assert_database(render("DB_TYPE=postgresql\n"), dict(POSTGRES, DB_TYPE="postgresql"))
+
+    def test_the_postgres_comments_are_enough(self):
+        text = COMPOSE
+        for comment, places in {
+            "# Uncomment to use PostgreSQL": 2,
+            "# Reuse the 9.x postgres_data volume by keeping the same project directory or -p name.": 1,
+            "# Uncomment for PostgreSQL persistent storage": 1,
+        }.items():
+            self.assertEqual(text.count(comment + "\n"), places, comment)
+            text = uncomment(text, comment)
+        shell = {"DB_TYPE": "postgresql", "POSTGRES_PASSWORD": "example"}
+        services = render(shell=shell, compose=text)
+        self.assertEqual(set(services), {"postgres", "telegram-backup", "telegram-viewer"})
+        self.assertEqual(text.count("\n    depends_on:\n      postgres:\n"), 2)
+
+        # The secrets lines need the block at the end of the file, and say so.
+        comment = "# Only with the secrets block at the end of this file"
+        self.assertEqual(text.count(comment + "\n"), 2)
+        text = uncomment(text, comment)
+        with self.assertRaises(subprocess.CalledProcessError):
+            render(shell=shell, compose=text)
+        render(shell=shell, compose=uncomment(text, "# readable by UID 1000."))
 
     def test_split_login_wins_only_in_backup(self):
         services = render(

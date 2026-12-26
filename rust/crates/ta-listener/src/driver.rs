@@ -289,10 +289,11 @@ impl Retry {
     /// Wait for the next try. True if a stop request came first. Any other
     /// error, and the one after the last pause, goes back to the caller.
     async fn stopped(&mut self, e: Error, stop: impl Future<Output = ()>) -> Result<bool> {
-        use ta_backup::Error::{Database, Disconnected, Io, Locked, Storage};
+        use ta_backup::Error::{Database, Denied, Disconnected, Io, Locked, Storage};
         let archive = matches!(
             e,
-            Error::Database | Error::Writer(Database | Disconnected | Locked | Storage | Io(_))
+            Error::Database
+                | Error::Writer(Database | Disconnected | Locked | Storage | Io(_) | Denied(_))
         );
         let Some(&pause) = self.pauses.next().filter(|_| archive) else {
             return Err(e);
@@ -823,8 +824,11 @@ mod tests {
     #[tokio::test]
     async fn a_disk_error_is_tried_again_and_a_refused_login_is_not() {
         let disk = Error::Writer(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        let refused = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the system");
+        let folder = ta_media::denied(std::path::Path::new("."), refused);
         for (error, again) in [
             (disk, true),
+            (Error::Writer(folder.into()), true),
             (Error::Writer(ta_backup::Error::Unauthorized), false),
         ] {
             let mut retry = Retry::new(&[0.0]);

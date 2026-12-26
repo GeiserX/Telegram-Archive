@@ -587,6 +587,18 @@ impl Database {
     /// A configuration command only parses the target. Do not open a connection,
     /// initialize SQLite or create a missing path.
     pub fn configured_backup_matches(config: &ta_config::Config) -> Result<Option<bool>> {
+        Ok(Self::configured_backup(config)?.and_then(|(saved, expected)| same(&saved, &expected)))
+    }
+
+    /// The same check found a PostgreSQL record whose host, port, database and
+    /// revision agree. Only its schema needs a connection to compare.
+    pub fn configured_postgres_agrees(config: &ta_config::Config) -> bool {
+        matches!(Self::configured_backup(config), Ok(Some((saved, expected)))
+            if saved["kind"] == "postgres" && same(&saved, &expected).is_none())
+    }
+
+    /// The record of the backup and the one these settings would give.
+    fn configured_backup(config: &ta_config::Config) -> Result<Option<(Value, Value)>> {
         let Some(saved) = read(&config.backup_path) else {
             return Ok(None);
         };
@@ -611,7 +623,7 @@ impl Database {
             };
             postgres(&opts, name, None, HEAD)
         };
-        Ok(same(&saved, &expected))
+        Ok(Some((saved, expected)))
     }
 }
 
@@ -834,17 +846,33 @@ mod tests {
             None
         );
         let file = dir.path().join(MARKER);
+        assert!(!Database::configured_postgres_agrees(&cfg(url)));
         fs::write(&file, "{}").unwrap();
         assert_eq!(
             Database::configured_backup_matches(&cfg(url)).unwrap(),
             None
         );
+        assert!(!Database::configured_postgres_agrees(&cfg(url)));
         fs::write(&file, identity.to_string()).unwrap();
-        // Without connecting there is no schema to compare: no answer.
+        // Without connecting there is no schema to compare: no answer, but
+        // everything else agrees.
         assert_eq!(
             Database::configured_backup_matches(&cfg(url)).unwrap(),
             None
         );
+        assert!(Database::configured_postgres_agrees(&cfg(url)));
+        for other in [
+            "postgresql://other.invalid:5432/demo",
+            "postgresql://db.invalid:5433/demo",
+            "postgresql://db.invalid:5432/different",
+            "sqlite:///unused.db",
+            "sqlite:///:memory:",
+        ] {
+            assert!(
+                !Database::configured_postgres_agrees(&cfg(other)),
+                "{other}"
+            );
+        }
         assert_eq!(
             Database::configured_backup_matches(&cfg("postgresql://db.invalid/different")).unwrap(),
             Some(false)

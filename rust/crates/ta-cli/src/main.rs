@@ -106,6 +106,12 @@ fn main() -> ExitCode {
                 Ok(Some(false)) => Some(
                     "Viewer and backup database locations or revisions differ. Check DATABASE_URL, DB_TYPE and the archive mount.",
                 ),
+                Ok(None) if ta_db::Database::configured_postgres_agrees(config) => {
+                    loaded.report.notices.push(
+                        "The PostgreSQL host, port, database and schema revision match those the backup recorded. This check does not connect to PostgreSQL.".into(),
+                    );
+                    None
+                }
                 _ => Some(
                     "The backup database location could not be verified. Check the archive mount and start the backup first.",
                 ),

@@ -52,6 +52,7 @@ const userRole = ref(''), currentUsername = ref(''), loginError = ref('');
 const authCheckFailed = ref(false), loadingAuth = ref(true), checkingSession = ref(true);
 const showAdminPanel = ref(true), adminSessionsError = ref(''), adminSessionsMessage = ref('');
 let live = false;
+let appGuardActive = false;
 const isAuthenticated = {
     get value() { return live; },
     // Vue runs the watch after the code that set the value, as a microtask.
