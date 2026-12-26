@@ -1,0 +1,1 @@
+- **A stopped start no longer leaves a hidden file in the backup folder.** When the archive was killed while it wrote `.telegram-archive-database.json`, a small `.tmp` file stayed in `BACKUP_PATH`, one more each time. The next start now removes it. Files that 10.0.0 or older left, such as `.tmpbSf8Ns`, are not touched. (#917)
