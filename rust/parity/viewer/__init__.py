@@ -1,2 +1,2 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Offline viewer differential tests."""
+"""Viewer requests and response rules for the upgrade comparison."""
