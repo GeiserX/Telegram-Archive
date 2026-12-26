@@ -1,7 +1,7 @@
 # Docker images
 
 One Dockerfile builds `drumsergio/telegram-archive` and
-`drumsergio/telegram-archive-viewer`. Releases publish both as `10.0.0`.
+`drumsergio/telegram-archive-viewer`. Releases publish both as `10.0.1`.
 To move a 9.x archive, follow [Upgrading to 10.0](../../docs/operations/upgrading.md#upgrading-to-100).
 [REHEARSAL.md](REHEARSAL.md) is the synthetic test recipe for that move.
 

@@ -374,8 +374,8 @@ fn help_describes_native_commands_and_docker_setup() {
     for item in [
         "archive-tg auth import-telethon --from",
         "--env-file .env --env-file telegram.env",
-        "drumsergio/telegram-archive:10.0.0 archive-tg auth",
-        "drumsergio/telegram-archive:10.0.0 archive-tg schedule",
+        "drumsergio/telegram-archive:10.0.1 archive-tg auth",
+        "drumsergio/telegram-archive:10.0.1 archive-tg schedule",
     ] {
         assert!(help.contains(item), "missing from top-level help: {item}");
     }

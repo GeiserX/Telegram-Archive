@@ -24,11 +24,11 @@ Without them, no command fails. Videos get no thumbnail, and transcription sends
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "telegram-archive==10.0.0"
+python -m pip install "telegram-archive==10.0.1"
 archive-tg --version
 ```
 
-On Windows use `.venv\Scripts\Activate.ps1` in PowerShell. The version must be `10.0.0`.
+On Windows use `.venv\Scripts\Activate.ps1` in PowerShell. The version must be `10.0.1`.
 
 The PyPI package `archive-tg` has no files of its own. It installs the same version of `telegram-archive`, which holds the program and both commands. `pip install archive-tg` works, but `pipx` and `uv tool install` need a package with its own commands, so give them `telegram-archive`.
 

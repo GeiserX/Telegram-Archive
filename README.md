@@ -52,14 +52,14 @@ Try the viewer with generated chats and media before connecting an account. Both
 ```bash
 demo=$(docker volume create)
 docker run --rm --network none --read-only --tmpfs /tmp -v "$demo:/data" --entrypoint generate-dummy-db \
-  drumsergio/telegram-archive:10.0.0 --data-dir /data
+  drumsergio/telegram-archive:10.0.1 --data-dir /data
 docker run --rm --read-only --tmpfs /tmp -p 127.0.0.1:8000:8000 -v "$demo:/data" \
-  -e ALLOW_ANONYMOUS_VIEWER=true drumsergio/telegram-archive-viewer:10.0.0
+  -e ALLOW_ANONYMOUS_VIEWER=true drumsergio/telegram-archive-viewer:10.0.1
 ```
 
 Open [the demo](http://127.0.0.1:8000). Anonymous access is for this disposable volume only. Stop the viewer with Ctrl+C, then remove the demo with `docker volume rm "$demo"`.
 
-For your own archive you need Docker Compose, and an `api_id` and `api_hash` for your account from [my.telegram.org/apps](https://my.telegram.org/apps). [Configure the two services](https://geiserx.github.io/Archive-TG/getting-started/docker/#rust-services) with separate settings and pin both images to `10.0.0`. Each account owner approves the Telegram login. Run one backup and check its result before starting the scheduler. [Run with Docker](https://geiserx.github.io/Archive-TG/getting-started/docker/) has every step, and [Run on Unraid](https://geiserx.github.io/Archive-TG/getting-started/unraid/) covers Unraid.
+For your own archive you need Docker Compose, and an `api_id` and `api_hash` for your account from [my.telegram.org/apps](https://my.telegram.org/apps). [Configure the two services](https://geiserx.github.io/Archive-TG/getting-started/docker/#rust-services) with separate settings and pin both images to `10.0.1`. Each account owner approves the Telegram login. Run one backup and check its result before starting the scheduler. [Run with Docker](https://geiserx.github.io/Archive-TG/getting-started/docker/) has every step, and [Run on Unraid](https://geiserx.github.io/Archive-TG/getting-started/unraid/) covers Unraid.
 
 ## Documentation
 

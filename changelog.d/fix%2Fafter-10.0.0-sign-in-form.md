@@ -1,2 +1,0 @@
-- **"End every session" always reloads the page.** In 10.0.0 the sign-in page appeared without the reload when no chat was open. Now the page reloads in both cases.
-- The viewer clears the sign-in inputs after sign-in and when a session ends. A failed sign-in still keeps the username.

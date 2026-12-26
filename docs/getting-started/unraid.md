@@ -70,7 +70,7 @@ Install `Archive-TG Viewer` and point **Backups** at the same `/mnt/user/appdata
 Keep the archiver and every viewer stopped. Run the following commands in the Unraid terminal for the default SQLite layout. For another layout, match the viewer template’s database mounts, network and settings. Pass custom database variables in a private file with `--env-file PATH` before the image name. For PostgreSQL, keep the database server running.
 
 ```sh
-curl -fsSLo prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Archive-TG/v10.0.0/scripts/prepare_viewer_rollback.py
+curl -fsSLo prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Archive-TG/v10.0.1/scripts/prepare_viewer_rollback.py
 docker run --rm -i --entrypoint python \
   -v /mnt/user/appdata/telegram-archive/backups:/data/backups \
   drumsergio/telegram-archive-viewer:9.16.2 - --revoke-all < prepare_viewer_rollback.py

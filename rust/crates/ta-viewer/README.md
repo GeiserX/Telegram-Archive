@@ -28,4 +28,4 @@ Visit <http://127.0.0.1:8000/>. Stop the process with Ctrl+C. Remove the tempora
 
 ## Adding routes
 
-Mount protected routes inside the authentication middleware. Handlers must apply the authenticated principal's account and chat grants to every lookup. Register independently authenticated provider callbacks separately. Add new operations to `api/openapi.json`. If a response has times, booleans or Telegram ids that need conversion, also list its fields in `ta-viewer-shape/src/manifest.rs` and in `docs/rust-rewrite/API-10.md`.
+Mount protected routes inside the authentication middleware. Handlers must apply the authenticated principal's account and chat grants to every lookup. Register independently authenticated provider callbacks separately. Add new operations to `api/openapi.json`. If a response has times, booleans or Telegram ids that need conversion, also list its fields in `ta-viewer-shape/src/manifest.rs` and in `docs/rust-rewrite/API-10.md`. Then update the expected number of fields in the test `document_lists_exactly_the_manifest` in `ta-viewer-shape/src/tests.rs`.

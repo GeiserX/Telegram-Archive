@@ -1,1 +1,0 @@
-- Event webhooks now carry `sender_id` and `sender_name` for your own messages in private chats. 10.0.0 already did this, but its notes did not say so: in 9.x both were empty. When you edit an own message that 9.x archived, the event carries the id and an empty name.

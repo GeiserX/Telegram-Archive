@@ -119,10 +119,11 @@ For each user-facing change or documentation update, add bullets without
 headings to `changelog.d/<encoded-branch>.md`. Encode `%` as `%25` first,
 then `/` as `%2F`. For example, `fix/viewer-search` gives `fix%2Fviewer-search.md`.
 
-In the release PR, move the bullets under `## [Unreleased]` in the
-[changelog](docs/CHANGELOG.md). Add PR numbers and remove the fragments
-in the same commit. Give the section a version and date. Restore an empty
-`## [Unreleased]` above it. Before tagging, check that
+In the release PR, add a section `## [X.Y.Z] - YYYY-MM-DD` for the new version
+to the [changelog](docs/CHANGELOG.md). Put it between the empty
+`## [Unreleased]` and the previous release. Move the bullets there, add PR
+numbers and remove the fragments in the same commit. Never add bullets to
+the section of a released version. Before tagging, check that
 `git ls-files 'changelog.d/*.md'` returns no files.
 
 ## Issues and security
