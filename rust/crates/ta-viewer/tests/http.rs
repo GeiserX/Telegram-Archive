@@ -90,8 +90,13 @@ async fn page_matches_repository_template_with_all_replacements() {
     assert_eq!(body, expected);
     // A token the viewer does not fill would reach the reader as it is.
     let left: Vec<&str> = expected
-        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-        .filter(|word| word.len() > 4 && word.starts_with("__") && word.ends_with("__"))
+        .split("__")
+        .map(|name| name.trim_start_matches('_'))
+        .filter(|name| name.len() > 1 && name.starts_with(|c: char| c.is_ascii_uppercase()))
+        .filter(|name| {
+            name.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
         .collect();
     assert_eq!(left, Vec::<&str>::new());
 }
