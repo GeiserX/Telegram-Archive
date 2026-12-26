@@ -13040,12 +13040,33 @@
                     // Main panel keeps showing current topic messages
                 }
 
+                // Telegram's Unread folder is a live unread counter, and the archive
+                // never advances that state. Showing it would only mislead, so it is
+                // dropped from the viewer's tabs. To show it again (or hide another
+                // name), this is the one place to edit. The match is a trimmed,
+                // case-insensitive exact title, never a substring.
+                const HIDDEN_FOLDER_TITLES = ['unread']
+                const isHiddenFolder = (folder) => {
+                    const title = String(folder?.title ?? '').trim().toLowerCase()
+                    return HIDDEN_FOLDER_TITLES.includes(title)
+                }
                 const loadFolders = async () => {
                     try {
                         const res = await fetch('/api/folders', { credentials: 'include' })
                         if (res.ok) {
                             const data = await res.json()
-                            folders.value = data.folders || []
+                            const raw = data.folders || []
+                            const hidden = raw.filter(isHiddenFolder)
+                            folders.value = raw.filter((folder) => !isHiddenFolder(folder))
+                            const nav = currentNav.value
+                            if (nav?.type === 'chatList' && nav.filter && typeof nav.filter === 'object' && nav.filter.folderId) {
+                                const currentRef = nav.filter.folderRef
+                                const currentId = nav.filter.folderId
+                                if (hidden.some((folder) => (currentRef && folder.ref === currentRef) ||
+                                    Number(folder.id) === Number(currentId))) {
+                                    showAllChats()
+                                }
+                            }
                         }
                     } catch (e) {
                         console.error('Failed to load folders:', e)
@@ -13105,6 +13126,10 @@
                 }
 
                 const selectFolder = (folder) => {
+                    if (isHiddenFolder(folder)) {
+                        showAllChats()
+                        return
+                    }
                     navigateTo({ type: 'chatList', filter: {
                         folderRef: folder?.ref || null,
                         folderId: folder?.id || null,
@@ -13836,7 +13861,11 @@
                     if (nav.filter === 'all') return 'all'
                     if (nav.filter === 'archived') return 'archived'
                     if (nav.filter && typeof nav.filter === 'object' && nav.filter.folderId) {
-                        return `folder_${nav.filter.folderRef || nav.filter.folderId}`
+                        // Only a folder that the tab row actually shows can be the
+                        // pressed tab. A hidden Unread folder answers 'all' even
+                        // while the fallback load above is still landing.
+                        const tab = `folder_${nav.filter.folderRef || nav.filter.folderId}`
+                        return folders.value.some((folder) => folderTab(folder) === tab) ? tab : 'all'
                     }
                     return 'all'
                 })
