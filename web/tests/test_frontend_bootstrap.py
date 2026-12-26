@@ -4611,10 +4611,28 @@ console.log(JSON.stringify({{ rendered }}))
         body = body[: body.index("\n}\n")]
         classes = {class_name for class_name, _ in _SERVER_WORDING.values()}
         self.assertEqual(set(re.findall(r'"(MessageAction[A-Za-z]+)"', body)), classes)
-        # And every sentence, the two self-inflicted variants included.
-        sentences = {sentence for _, sentence in _SERVER_WORDING.values()} | {_SERVER_JOINED_SELF, _SERVER_LEFT}
-        written = {text.replace('\\"', '"') for text in re.findall(r'format!\("((?:[^"\\]|\\.)*)"\)', body)}
-        self.assertEqual(written, sentences)
+        # Every arm of the match, in order: its action, its condition and its
+        # sentence. An arm this cannot read fails too, so none is skipped.
+        alone = {
+            "MessageActionChatAddUser": ("affected_joined_self", _SERVER_JOINED_SELF),
+            "MessageActionChatDeleteUser": ("affected_left", _SERVER_LEFT),
+        }
+        expected = []
+        for class_name, sentence in _SERVER_WORDING.values():
+            if class_name in alone:
+                expected.append((class_name, *alone[class_name]))
+            expected.append((class_name, "", sentence))
+        match = body[body.index("match kind(action) {\n") : body.index("\n    })")]
+        _, *lines, fallback = match.splitlines()
+        self.assertEqual(fallback.strip(), "_ => return None,")
+        arm = re.compile(r'\s*"(MessageAction[A-Za-z]+)"(?: if (.+))? => format!\("((?:[^"\\]|\\.)*)"\),')
+        written = []
+        for line in lines:
+            found = arm.fullmatch(line)
+            self.assertIsNotNone(found, f"unexpected line in the match: {line.strip()}")
+            class_name, condition, text = found.groups(default="")
+            written.append((class_name, condition, text.replace('\\"', '"')))
+        self.assertEqual(written, expected)
         for action_type, (class_name, _) in _SERVER_WORDING.items():
             snake = re.sub(r"(?<!^)(?=[A-Z])", "_", class_name.removeprefix("MessageAction")).lower()
             self.assertEqual(action_type, snake)

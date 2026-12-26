@@ -145,7 +145,7 @@ What has no equivalent and stays out of this mode: substring search with `ILIKE`
 
 ## Python side
 
-A new `STDBAdapter` implements the same `DatabaseAdapter` method names behind the existing [`init_database`](../telegram_archive/db/__init__.py) entry point, selected by a `spacetimedb://host/db-name` database URL and an archiver token from the environment. The listener, the backup pass and the viewer keep their call sites.
+A new `STDBAdapter` implements the same `DatabaseAdapter` method names behind the existing [`init_database`](https://github.com/GeiserX/Archive-TG/blob/v9.16.2/telegram_archive/db/__init__.py) entry point, selected by a `spacetimedb://host/db-name` database URL and an archiver token from the environment. The listener, the backup pass and the viewer keep their call sites.
 
 - **Writes** are [`POST /v1/database/<db>/call/<reducer>`](https://spacetimedb.com/docs/http/database) with a JSON array of arguments and the archiver's bearer token. A reducer failure comes back as HTTP 530 with the error string and is raised as an exception.
 - **Batch size.** The call endpoint has a request body cap of about 2 MiB. Message batches carrying raw Telethon JSON must stay well under that, which the default batch of 100 does.
