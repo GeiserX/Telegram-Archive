@@ -434,10 +434,11 @@ fn read(root: &Path) -> Option<Value> {
 
 const STAGED_PREFIX: &str = ".telegram-archive-database.json.";
 const STAGED_SUFFIX: &str = ".tmp";
+const STAGED_RANDOM: usize = 20;
 
 /// A killed process cannot run NamedTempFile's destructor. Remove the staged
 /// markers that no writer holds locked. Where locking is unavailable, they are
-/// left alone.
+/// left alone, and so is any file that `stage` could not have written.
 fn collect_stale(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -447,8 +448,17 @@ fn collect_stale(root: &Path) {
         let staged = name
             .to_str()
             .and_then(|n| n.strip_prefix(STAGED_PREFIX))
-            .is_some_and(|n| n.ends_with(STAGED_SUFFIX));
-        if !staged || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            .and_then(|n| n.strip_suffix(STAGED_SUFFIX))
+            .is_some_and(|n| {
+                n.len() == STAGED_RANDOM && n.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        // Does not follow a symbolic link.
+        let small = || {
+            entry
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= MARKER_LIMIT as u64)
+        };
+        if !staged || !small() {
             continue;
         }
         // Some network filesystems lock only a file open for writing.
@@ -469,11 +479,13 @@ fn stage(root: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     loop {
         let staged = tempfile::Builder::new()
             .prefix(STAGED_PREFIX)
+            .rand_bytes(STAGED_RANDOM)
             .suffix(STAGED_SUFFIX)
             .tempfile_in(root)?;
         // Another process can collect the file before it is locked.
         match staged.as_file().try_lock() {
             Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Ok(()) if !staged.path().try_exists()? => {}
             _ => return Ok(staged),
         }
@@ -728,14 +740,43 @@ mod tests {
         publish(root, &value).unwrap();
         assert_eq!(names(), [MARKER]);
 
-        // The file of a running writer and other temporary files stay.
+        // The file of a running writer stays.
         let running = stage(root).unwrap();
-        fs::write(root.join(".tmpAbC123"), b"other").unwrap();
         publish(root, &value).unwrap();
         let staged = running.path().file_name().unwrap().to_str().unwrap();
-        assert_eq!(names(), [MARKER, staged, ".tmpAbC123"]);
+        assert_eq!(names(), [MARKER, staged]);
         running.persist(root.join(MARKER)).unwrap();
-        assert_eq!(names(), [MARKER, ".tmpAbC123"]);
+        assert_eq!(names(), [MARKER]);
+    }
+
+    #[test]
+    fn only_staged_markers_are_collected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let token = "a".repeat(STAGED_RANDOM);
+        let staged = format!("{STAGED_PREFIX}{token}{STAGED_SUFFIX}");
+        let others = [
+            ".tmpAbC123".to_owned(),
+            format!("{STAGED_PREFIX}saved-copy{STAGED_SUFFIX}"),
+            format!(
+                "{STAGED_PREFIX}{}{STAGED_SUFFIX}",
+                "-".repeat(STAGED_RANDOM)
+            ),
+            format!("{STAGED_PREFIX}{token}"),
+        ];
+        for name in others.iter().chain([&staged]) {
+            fs::write(root.join(name), b"{}").unwrap();
+        }
+        collect_stale(root);
+        for name in &others {
+            assert!(root.join(name).exists(), "{name}");
+        }
+        assert!(!root.join(&staged).exists());
+
+        // No marker is this large, whatever the name says.
+        fs::write(root.join(&staged), vec![0; MARKER_LIMIT + 1]).unwrap();
+        collect_stale(root);
+        assert!(root.join(&staged).exists());
     }
 
     #[test]
