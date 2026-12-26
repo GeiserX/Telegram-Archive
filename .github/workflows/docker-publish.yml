@@ -14,21 +14,13 @@ on:
       - 'rust/crates/**'
       - '.github/workflows/native-release.yml'
       - 'Dockerfile'
-      - 'requirements.txt'
       - 'pyproject.toml'
-      - 'uv.lock'
-      - 'scripts/**'
-      - 'telegram_archive/**'
-      - 'src/**'
       - '.github/workflows/docker-publish.yml'
       - '.github/scripts/release_aliases.py'
-      # Exclude viewer-only changes
-      - '!telegram_archive/web/**'
-      - '!.github/workflows/docker-publish-viewer.yml'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Republish an existing release tag (e.g., v3.0.6): rebuilds THAT tagged commit. Leave empty to build main.'
+        description: 'Republish an existing release tag (10.0.0 or later, e.g. v10.0.0): rebuilds THAT tagged commit. Leave empty to build main.'
         required: false
         type: string
 
@@ -36,37 +28,11 @@ env:
   DOCKER_IMAGE: drumsergio/telegram-archive
 
 jobs:
-  test:
+  resolve:
     runs-on: ubuntu-latest
-    # Repository-controlled code runs here; the token needs nothing but checkout.
+    timeout-minutes: 5
     permissions:
       contents: read
-    # PostgreSQL is a first-class supported backend, so the publish gate runs
-    # against a real server, same as the Tests workflow.
-    services:
-      postgres:
-        # Same pin as docker-compose.yml. Never :latest.
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: telegram
-          POSTGRES_PASSWORD: ci-not-a-secret
-          POSTGRES_DB: telegram_archive_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U telegram -d telegram_archive_ci"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      # Deliberately not DATABASE_URL. telegram_archive/db/base.py, telegram_archive/alembic/env.py and
-      # scripts/entrypoint.sh all treat DATABASE_URL as "the archive", so
-      # exporting it job-wide would silently repoint every test that builds a
-      # bare DatabaseManager() at PostgreSQL — where init() does not create
-      # tables. This variable is read only by the real-engine fixtures in
-      # tests/conftest.py, which never touch the database named here: they
-      # create their own telegram_archive_pytest / _parity_* databases on it.
-      TEST_POSTGRES_URL: postgresql://telegram:ci-not-a-secret@localhost:5432/telegram_archive_ci
     outputs:
       resolved_sha: ${{ steps.resolve.outputs.sha }}
     steps:
@@ -74,10 +40,9 @@ jobs:
       # version onto whatever ref the run happened to use. Refuse inputs that
       # are not existing git tags before anything builds. The input reaches the
       # shell via env, never inline interpolation.
-      # Resolve the commit to build EXACTLY ONCE. Both jobs used to resolve
-      # the tag name independently, so a tag re-pointed between the test
-      # checkout and the build checkout published a commit the tests never
-      # saw. The build job consumes this job's resolved SHA instead.
+      # Resolve the commit to build EXACTLY ONCE. If each job resolved the tag
+      # name itself, a tag moved between two jobs would mix two commits. Every
+      # job below uses this SHA.
       - name: Resolve and pin the commit to build
         id: resolve
         env:
@@ -85,7 +50,13 @@ jobs:
         run: |
           if [ -n "$DISPATCH_TAG" ]; then
             if [[ ! "$DISPATCH_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9._-]+)?$ ]]; then
-              echo "::error::Choose a version tag such as v9.14.2"
+              echo "::error::Choose a version tag such as v10.0.0"
+              exit 1
+            fi
+            # 9.x images are Python. Their tests and Dockerfile stages are on release/9.x.
+            MAJOR=${DISPATCH_TAG#v}
+            if (( 10#${MAJOR%%.*} < 10 )); then
+              echo "::error::Run this workflow from release/9.x to republish $DISPATCH_TAG"
               exit 1
             fi
             LINES=$(git ls-remote --exit-code --tags \
@@ -101,52 +72,14 @@ jobs:
             SHA="${{ github.sha }}"
           fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
-        with:
-          # Dispatch with a tag input builds that tag's commit; everything else
-          # keeps building the triggering ref exactly as before.
-          # The pinned commit: the dispatch tag's target, or the push's own SHA.
-          ref: ${{ steps.resolve.outputs.sha }}
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.14'
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      # Test the locked Python package and rollback image dependencies.
-      - name: Install dependencies
-        run: uv sync --locked --extra dev --no-install-project
-      # -rs prints skip reasons, which the next step reads. pipefail keeps a
-      # pytest failure from being swallowed by tee.
-      - name: Run lint and tests
-        run: |
-          set -o pipefail
-          uv run --no-sync ruff check .
-          uv run --no-sync ruff format --check .
-          uv run --no-sync python -m pytest tests/ -q -p no:cacheprovider --tb=short -rs | tee pytest-output.log
-      # The dual-backend fixtures skip the PostgreSQL leg when no server
-      # answers, so a broken service container would turn this job green while
-      # testing half of what it claims to. Skipping is correct on a laptop
-      # without Docker; in CI it is a failure.
-      - name: Fail if the PostgreSQL leg was skipped
-        run: |
-          if grep -q "no PostgreSQL server reachable" pytest-output.log; then
-            echo "::error::PostgreSQL tests were skipped - the service container was not reachable."
-            echo "PostgreSQL is a first-class backend; this job must exercise it."
-            exit 1
-          fi
-          echo "PostgreSQL leg ran."
 
   native:
-    needs: test
+    needs: resolve
     permissions:
       contents: read
     uses: ./.github/workflows/native-release.yml
     with:
-      sha: ${{ needs.test.outputs.resolved_sha }}
+      sha: ${{ needs.resolve.outputs.resolved_sha }}
 
   # Build each architecture on its own native runner: under QEMU the arm64 Rust
   # build takes over an hour. Nothing gets a tag here. Each image is pushed by
@@ -154,7 +87,7 @@ jobs:
   build:
     # Publish edge on main. Only a stable release can move floating version tags.
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
-    needs: [test, native]
+    needs: [resolve, native]
     strategy:
       matrix:
         include:
@@ -170,11 +103,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          # Same source rule as the test job: the dispatch tag input is
+          # Same source rule as the resolve job: the dispatch tag input is
           # authoritative for the content, not just the image label.
-          # The exact commit the test job resolved and tested - never a second
+          # The exact commit that was resolved and tested - never a second
           # by-name resolution that could see a re-pointed tag.
-          ref: ${{ needs.test.outputs.resolved_sha }}
+          ref: ${{ needs.resolve.outputs.resolved_sha }}
           persist-credentials: false
 
       - name: Set up Docker Buildx
@@ -250,7 +183,7 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     runs-on: ubuntu-latest
-    needs: [test, build]
+    needs: [resolve, build]
     permissions:
       contents: read
 
@@ -259,7 +192,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           # The commit that was tested and built, for its manifest checker.
-          ref: ${{ needs.test.outputs.resolved_sha }}
+          ref: ${{ needs.resolve.outputs.resolved_sha }}
           persist-credentials: false
 
       - name: Set up Docker Buildx

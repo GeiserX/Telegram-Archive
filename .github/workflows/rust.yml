@@ -7,10 +7,8 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
-      - 'telegram_archive/**'
       - 'web/**'
       - 'pyproject.toml'
-      - 'uv.lock'
       - '.github/workflows/rust.yml'
   workflow_dispatch:
 
@@ -107,11 +105,6 @@ jobs:
         with:
           python-version: '3.14'
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Compare search queries with Python
-        working-directory: .
-        run: |
-          uv sync --locked --no-install-project
-          uv run --no-sync python rust/parity/search.py
       - name: Import sessions written by Telethon 1.1 to the locked release
         working-directory: .
         run: |
@@ -121,16 +114,26 @@ jobs:
           for version in 1.1.1 1.6.2 1.10.10 1.24.0; do
             uv run --no-project --python 3.12 --with "telethon==$version" python "$script" fixtures "$fixtures"
           done
-          uv run --no-sync python "$script" fixtures "$fixtures"
+          # The release that 9.14.2 to 9.16.2 locked.
+          uv run --no-project --python 3.14 --with 'telethon==1.46.0' python "$script" fixtures "$fixtures"
           TA_TELETHON_FIXTURES="$fixtures" cargo test --locked --manifest-path rust/Cargo.toml -p ta-telegram sessions_written_by_telethon -- --nocapture 2>&1 | tee "$RUNNER_TEMP/telethon.log"
           grep -E 'checked 70 Telethon sessions$' "$RUNNER_TEMP/telethon.log"
-      - name: Check migrations with SQLite and a temporary PostgreSQL cluster
+      - name: Compare search queries and migrations with Python 9.14.2
         working-directory: .
         run: |
           pg_bin=$(pg_config --bindir)
           export PATH="$pg_bin:$PATH"
-          uv sync --locked --extra dev --no-install-project
-          uv run --no-sync python rust/crates/ta-db/tests/parity.py
+          # Python 9.14.2, with the packages it was released with, makes the archives.
+          reference="$RUNNER_TEMP/python-9.14.2"
+          mkdir "$reference"
+          git fetch --no-tags --depth=1 origin 47ba67af12a1dfc44c9a6dc0ea8549036fdb1d82
+          git archive 47ba67af12a1dfc44c9a6dc0ea8549036fdb1d82 telegram_archive tests pyproject.toml uv.lock |
+            tar -x -C "$reference"
+          uv sync --project "$reference" --locked --extra dev --no-install-project
+          export TA_PYTHON_REFERENCE="$reference"
+          "$reference/.venv/bin/python" rust/parity/search.py
+          # On SQLite and on a temporary PostgreSQL cluster.
+          "$reference/.venv/bin/python" rust/crates/ta-db/tests/parity.py
       - name: Exercise the PostgreSQL writer and merge target on isolated clusters
         working-directory: .
         run: |
