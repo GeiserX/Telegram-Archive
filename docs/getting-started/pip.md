@@ -70,7 +70,7 @@ Follow [Upgrading a pip install](../operations/upgrading.md#upgrading-a-pip-inst
 
 ## From a git checkout
 
-Build the [Rust executable](../reference/cli.md#rust-binaries) from the root of a release checkout. The Python project at the root supports comparison and rollback tests.
+Build the [Rust executable](../reference/cli.md#rust-binaries) from the root of a release checkout.
 
 ## Next steps
 

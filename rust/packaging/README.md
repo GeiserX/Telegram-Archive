@@ -2,8 +2,7 @@
 
 Install `telegram-archive` from PyPI. The native wheel provides
 `archive-tg`, `telegram-archive` and `python -m telegram_archive`. Both
-commands invoke `telegram_archive._binary:main`. The Python project at
-the repository root is for comparison and rollback tests.
+commands invoke `telegram_archive._binary:main`.
 
 The PyPI package `archive-tg` is one `py3-none-any` wheel. It holds only its
 metadata and the license, and depends on the same version of
