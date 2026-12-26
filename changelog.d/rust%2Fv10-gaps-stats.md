@@ -1,1 +1,0 @@
-- Statistics rebuild at startup when the cached figures are missing, report the calculation time that belongs to the figures shown, and a refresh can no longer be undone by a size read that started before it.

@@ -1,1 +1,0 @@
-- Media retries and verification share one dialog lookup per account and sweep. WHITELIST_RESOLVE_DIALOG_LIMIT bounds that lookup, including when it fails. Set it to zero to disable the lookup.

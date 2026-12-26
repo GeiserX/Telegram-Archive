@@ -1,1 +1,0 @@
-- Two Telegram Archive processes that start for the first time on one session folder no longer fail with "9.x holds .tg-archive.lock": the second waits for the first to finish its import. A stalled PostgreSQL server no longer blocks viewer notifications or the realtime listener, which now reconnects after a stalled handshake.

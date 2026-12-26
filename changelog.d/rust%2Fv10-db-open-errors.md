@@ -1,5 +1,0 @@
-- When the archive database does not open, the error now names it and gives the reason. A SQLite error shows the file path. A PostgreSQL error shows `user@host:port/database` and the real connection error, never the password.
-- A busy, locked, read-only or full SQLite archive now gives its own advice, also when the archive does not open. An upgrade that needs the archive to itself says to stop the viewer first.
-- A PostgreSQL `DATABASE_URL` with `?ssl=require` (or another asyncpg `ssl` value) still enforces TLS. Any other `ssl` value is refused, as 9.x refused it. Options v10 does not use are logged by name only.
-- A new SQLite archive starts in WAL mode, as under 9.x. An existing archive keeps its journal mode.
-- A SQLite `DATABASE_URL` with `%` in the filename opens that exact file, as under 9.x.

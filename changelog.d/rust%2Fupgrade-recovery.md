@@ -1,1 +1,0 @@
-- Compare files, rows and viewer responses after interrupted upgrades and rollback.

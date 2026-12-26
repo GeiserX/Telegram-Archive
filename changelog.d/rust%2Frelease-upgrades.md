@@ -1,1 +1,0 @@
-- Verify upgrades from historical Python images on both databases.
