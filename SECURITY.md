@@ -55,7 +55,7 @@ The following are in scope:
 ## Security Best Practices for Users
 
 - Never expose the backup container's Telegram session files
-- Use strong passwords for the web viewer's basic authentication
+- Use strong passwords for viewer accounts
 - Run the viewer behind a reverse proxy with TLS
 - Keep your Docker images updated
-- Do not share your `API_ID` / `API_HASH` credentials publicly
+- Do not share your `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` credentials publicly

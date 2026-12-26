@@ -1,6 +1,6 @@
 # Rust workspace
 
-The native program runs the backup and viewer. The Python source remains the comparison reference. See the [port plan](../docs/rust-rewrite/PLAN.md) and [upgrade procedure](../docs/operations/upgrading.md#upgrading-to-100).
+The native program runs the backup and viewer. The search and migration checks use a separate checkout of 9.14.2. The 9.x branch is `release/9.x`. See the [port plan](../docs/rust-rewrite/PLAN.md) and [upgrade procedure](../docs/operations/upgrading.md#upgrading-to-100).
 
 From the repository root, install stable Rust with Clippy and rustfmt, Python 3.14 and uv. Run the workspace checks and the search comparison with these commands.
 

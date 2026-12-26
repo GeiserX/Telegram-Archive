@@ -51,6 +51,7 @@ wheels/
 venv/
 .venv
 .venv/
+.venv-docs/
 ENV/
 env/
 
