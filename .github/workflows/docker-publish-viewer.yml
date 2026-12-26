@@ -16,6 +16,7 @@ on:
       - 'rust/docker/start-viewer.sh'
       - 'pyproject.toml'
       - 'web/**'
+      - '!web/tests/**'
       - '.github/workflows/docker-publish-viewer.yml'
       - '.github/scripts/release_aliases.py'
   workflow_dispatch:

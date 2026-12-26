@@ -109,7 +109,7 @@ line-length = 120
 [tool.ruff.per-file-target-version]
 # Rollback scripts run on Pythons we do not control: the inline Python of
 # rollback-viewer.sh uses the host's python3. Keep them parseable on 3.8;
-# tests/test_rollback_scripts_python_floor.py checks the same floor.
+# tests/repo/test_rollback_scripts_python_floor.py checks the same floor.
 "scripts/prepare_viewer_rollback.py" = "py38"
 
 [tool.ruff.lint]
@@ -156,5 +156,4 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
-testpaths = ["tests"]
+testpaths = ["web/tests", "tests/repo"]

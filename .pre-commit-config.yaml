@@ -1,6 +1,6 @@
 # Vendored assets are byte-exact copies of upstream files, so no hook may touch them:
 # - web/static/vendor/ is checked against a sha256 manifest
-#   by tests/test_vendored_assets.py.
+#   by web/tests/test_page_assets.py.
 # - rust/crates/ta-viewer/api/vendor/ lists its sha256 sums in its README.md.
 exclude: '^(web/static/vendor|rust/crates/ta-viewer/api/vendor)/'
 
@@ -20,7 +20,7 @@ repos:
         args: [--maxkb=500]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    # Keep in step with the ruff version in uv.lock, which is what CI runs.
+    # Keep in step with the version in .github/workflows/lint.yml.
     rev: v0.17.8
     hooks:
       - id: ruff

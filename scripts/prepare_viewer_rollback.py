@@ -64,7 +64,7 @@ def resolve_database_url(environ: Mapping[str, str]) -> str:
     Mirrors ``DatabaseManager._build_database_url`` in
     ``telegram_archive/db/base.py`` (unchanged since 9.14.2), minus its
     ``os.makedirs`` call: this script must not create a directory.
-    tests/test_prepare_viewer_rollback.py keeps the two in step.
+    tests/rollback/test_prepare_viewer_rollback.py keeps the two in step.
     """
     database_url = environ.get("DATABASE_URL")
     if database_url:

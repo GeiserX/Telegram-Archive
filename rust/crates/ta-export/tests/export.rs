@@ -6,7 +6,7 @@ use std::{
 };
 use ta_export::{backup::*, cli::*, media::LocalMedia, *};
 
-const GOLDEN: &str = include_str!("../../../../tests/fixtures/export_json_golden.json");
+const GOLDEN: &str = include_str!("fixtures/export_json_golden.json");
 
 #[derive(Default)]
 struct Fixture {
