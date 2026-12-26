@@ -214,6 +214,32 @@ class TestViewerLogin:
         data = resp.json()
         assert data["role"] == "viewer"
 
+    @pytest.mark.parametrize(
+        "viewer",
+        [
+            None,
+            {"username": "nobody", "password_hash": "00" * 32, "salt": "abc", "is_active": 0},
+            {"username": "nobody", "password_hash": "00" * 32, "salt": "abc", "is_active": 1},
+        ],
+        ids=["unknown", "disabled", "active"],
+    )
+    def test_wrong_password_costs_one_hash_for_any_name(self, auth_env, monkeypatch, viewer):
+        mock_db = _make_mock_db()
+        mock_db.get_viewer_by_username = AsyncMock(return_value=viewer)
+        client, mod, _ = _get_client(mock_db)
+        hashed = []
+
+        def count_hash(password, salt):
+            hashed.append(password)
+            return "11" * 32
+
+        monkeypatch.setattr(mod, "_hash_password", count_hash)
+
+        resp = client.post("/api/login", json={"username": "nobody", "password": "wrong"})
+
+        assert resp.status_code == 401
+        assert hashed == ["wrong"]
+
 
 class TestPerUserFiltering:
     """Tests for per-user chat filtering."""

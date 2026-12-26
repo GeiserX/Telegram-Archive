@@ -602,6 +602,36 @@ async fn zero_session_days_keep_anonymous_and_proxy_access() {
 }
 
 #[tokio::test]
+async fn wrong_password_takes_as_long_for_any_name() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt,is_active) VALUES
+        ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263',1),
+        ('disabled','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263',0),
+        ('proxied','','proxy-auth',1)"
+    );
+    let a = app(&db, config());
+    // The fastest of three, so a busy machine only slows some of them.
+    let mut fastest = Vec::new();
+    for name in ["reader", "disabled", "proxied", "nobody"] {
+        let body = json!({"username": name, "password": "wrong"}).to_string();
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            request(&a, "/api/login", &body, &[], 401).await;
+            best = best.min(start.elapsed());
+        }
+        fastest.push((name, best));
+    }
+    // Without the hash, a login takes a few percent of the time.
+    let known = fastest[0].1;
+    for (name, time) in &fastest[1..] {
+        assert!(*time > known / 3, "{name}: {time:?}, reader: {known:?}");
+    }
+}
+
+#[tokio::test]
 async fn rate_limit_shared_and_invalid_input_is_free() {
     let db = memory().await;
     let mut cfg = config();

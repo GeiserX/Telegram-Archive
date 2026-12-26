@@ -159,19 +159,19 @@ impl Auth {
     }
 }
 
+// A hash that isn't valid hex never matches, but takes as long as one that is.
 fn matches_secret(input: &str, salt: &[u8], expected: &str) -> bool {
     let mut hash = [0u8; 32];
-    if hex::decode_to_slice(expected, &mut hash).is_err() {
-        return false;
-    }
-    pbkdf2::verify(
+    let valid = hex::decode_to_slice(expected, &mut hash).is_ok();
+    let equal = pbkdf2::verify(
         pbkdf2::PBKDF2_HMAC_SHA256,
         NonZeroU32::new(600_000).unwrap(),
         salt,
         input.as_bytes(),
         &hash,
     )
-    .is_ok()
+    .is_ok();
+    valid && equal
 }
 
 pub(super) fn same(a: &str, b: &str) -> bool {
@@ -233,11 +233,13 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
         ));
     }
     let mut verified = None;
+    let mut hashed = false;
     if let Ok(Some((hash, salt, 1, ..))) = row {
         let input = password.to_owned();
         verified = auth
             .verify(move || matches_secret(&input, salt.as_bytes(), &hash).then_some((hash, salt)))
             .await?;
+        hashed = true;
     }
     let key = session_key()?;
     let user = if let Some((hash, salt)) = verified {
@@ -274,6 +276,12 @@ pub(super) async fn login(State(auth): State<Access>, req: Request) -> Result<Re
             Some(cause),
         ));
     } else {
+        // Without an active viewer of this name nothing was hashed yet. Do the
+        // same work, or the response time would tell which names exist.
+        if !hashed {
+            let input = password.to_owned();
+            auth.verify(move || matches_secret(&input, b"", "")).await?;
+        }
         waits
             .audit(db, &meta, username, "unknown", "login_failed", LOGIN)
             .await;
