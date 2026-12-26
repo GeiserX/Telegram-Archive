@@ -831,5 +831,20 @@
   "Enter both the date and the time, or clear the field.": "请同时输入日期和时间，或清空该字段。",
   "Viewer authentication is not configured": "未配置查看器身份验证",
   "Password sign-in is not configured": "未配置密码登录",
-  "Database temporarily unavailable, please try again later": "数据库暂时不可用，请稍后重试"
+  "Database temporarily unavailable, please try again later": "数据库暂时不可用，请稍后重试",
+  "Exit fullscreen": "退出全屏",
+  "Exit picture in picture": "退出画中画",
+  "Fullscreen": "全屏",
+  "Loop video": "循环播放",
+  "Mute": "静音",
+  "Pause": "暂停",
+  "Picture in picture": "画中画",
+  "Play": "播放",
+  "Playback position": "播放进度",
+  "Share": "分享",
+  "The file is missing or its format is not supported.": "文件缺失或格式不受支持。",
+  "Unable to play": "无法播放",
+  "Unmute": "取消静音",
+  "Video player": "视频播放器",
+  "Volume": "音量"
 }
