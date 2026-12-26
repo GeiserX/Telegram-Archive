@@ -1,1 +1,0 @@
-- The Docker tag `latest` is now 10.x. Before, it stayed on 9.x. If your containers use `latest`, their next update installs 10.x, so read [Upgrading to 10.0](operations/upgrading.md#upgrading-to-100) first. To stay on 9.x, set the tag of both images to `9`.

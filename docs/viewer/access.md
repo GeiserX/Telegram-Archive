@@ -190,7 +190,7 @@ You can run more than one viewer container against the same archive, for example
 
 Upgrade every viewer that shares the database together. A 9.x viewer cannot use the 10.0 session format.
 
-1. In the 10.0 Compose file, uncomment `telegram-channel-viewer` under `services`. Keep `drumsergio/telegram-archive-viewer:10.0.0`, the same tag as the main viewer. The example binds `127.0.0.1:8001:8000` and shares only `./data/backups`.
+1. In the 10.0 Compose file, uncomment `telegram-channel-viewer` under `services`. Keep `drumsergio/telegram-archive-viewer:10.0.1`, the same tag as the main viewer. The example binds `127.0.0.1:8001:8000` and shares only `./data/backups`.
 2. Set `DISPLAY_CHAT_IDS` and `VIEWER_USERNAME`. Create a separate password file at `./secrets/channel_viewer_password` readable by UID 1000. Enable the top-level `secrets` block and its `channel_viewer_password` entry. Keep `VIEWER_PASSWORD_FILE` in the service.
 3. The example takes only viewer and database settings from the project environment. It never reads backup credentials or the main viewer's login. Keep its database settings identical to the main viewer's. Copy any [extra database mount](../getting-started/docker.md#shared-settings) and grant access to any database secret it needs.
 4. After migration, check the settings and start the second viewer.

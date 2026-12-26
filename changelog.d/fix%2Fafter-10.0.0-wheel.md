@@ -1,1 +1,0 @@
-- Fixed: `pip install telegram-archive` and `pip install archive-tg` did not offer 10.0.0. The Windows wheel held its web files and license with Windows line endings, so the release check refused it and nothing was published to PyPI. Every wheel now holds the same text files, whatever system builds it.

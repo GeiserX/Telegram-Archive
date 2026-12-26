@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-VERSION = "10.0.0"
+VERSION = "10.0.1"
 
 # Names that belong to the Telegram login: credentials, sessions, proxy and
 # every per-account setting. They live in telegram.env and never reach the viewer.
